@@ -1,0 +1,96 @@
+From a46da124bb003fb04451d054210d5330f0cc9a75 Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Sat, 12 Dec 2026 09:23:26 +0800
+Subject: [PATCH 20/21] arm64: map a memory root disk that lies in excluded
+ memory
+
+A disk of 2 GiB does not fit between the loaded image and the first hole of the Y700's memory. The loader puts it
+into a higher bank and lists its range as excluded, so that the VM never gets its pages. Excluded ranges have no mapping
+in the physical aperture, though, and IOFindBSDRoot hands ml_static_ptovirt() of the disk to the memory disk driver.
+Map exactly the range of /chosen/memory-map RAMDisk when it lies in an excluded range; panic when it does only partly.
+---
+ osfmk/arm64/arm_vm_init.c | 47 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 45 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 0f306d5..d351396 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -367,8 +367,8 @@ SECURITY_READ_ONLY_LATE(addr64_t) first_avail_phys = 0;
+  * lives in boot-allocated memory because IOKit frees the flattened device tree.
+  *
+  * A page of an excluded range has its entry in the linear page array and in the pmap's per-page tables, but it
+- * never reaches the free list, is not stolen by the boot allocator, has no physical aperture mapping, and does
+- * not count as memory.
++ * never reaches the free list, is not stolen by the boot allocator, has no physical aperture mapping (except for a
++ * memory disk there, see arm_vm_excluded_disk_init), and does not count as memory.
+  *
+  * Everything the kernel places directly behind the loaded image before the VM takes over (translation tables,
+  * the pmap's tables) is contiguous. The loader keeps ARM_VM_EXCLUDED_RESERVE bytes behind the image free of
+@@ -386,6 +386,43 @@ SECURITY_READ_ONLY_LATE(static arm_vm_excluded_range_t *) arm_vm_excluded_table;
+ SECURITY_READ_ONLY_LATE(static unsigned int)              arm_vm_excluded_count;
+ SECURITY_READ_ONLY_LATE(static uint64_t)                  arm_vm_excluded_size;
+ 
++/*
++ * A memory root disk (/chosen/memory-map RAMDisk) that the loader put into an excluded range, because it is too large
++ * for the room behind the image: its pages stay out of the VM like those of any excluded range, but the physical
++ * aperture maps them, so that ml_static_ptovirt() gives the memory disk driver an address that works.
++ */
++SECURITY_READ_ONLY_LATE(static pmap_paddr_t) arm_vm_excluded_disk_base;
++SECURITY_READ_ONLY_LATE(static pmap_paddr_t) arm_vm_excluded_disk_end;
++
++static void
++arm_vm_excluded_disk_init(void)
++{
++	DTEntry map;
++	const uint8_t *range;
++	unsigned int range_size;
++	uint64_t base, size;
++	pmap_paddr_t excluded_base, excluded_end;
++
++	if (SecureDTLookupEntry(NULL, "/chosen/memory-map", &map) != kSuccess ||
++	    SecureDTGetProperty(map, "RAMDisk", (void const **)&range, &range_size) != kSuccess ||
++	    range_size != 2 * sizeof(uint64_t)) {
++		return;
++	}
++	/* A device tree property is aligned to four bytes only. */
++	memcpy(&base, range, sizeof(base));
++	memcpy(&size, range + sizeof(base), sizeof(size));
++	if (size == 0 || !arm_vm_excluded_range(base, &excluded_base, &excluded_end) || base + size <= excluded_base) {
++		return; /* no disk, or one behind the image */
++	}
++	if (((base | size) & PAGE_MASK) != 0 || base < excluded_base || size > excluded_end - base) {
++		panic("the memory disk at 0x%llx + 0x%llx is only partly in the excluded memory 0x%llx..0x%llx",
++		    (unsigned long long)base, (unsigned long long)size, (unsigned long long)excluded_base,
++		    (unsigned long long)excluded_end);
++	}
++	arm_vm_excluded_disk_base = base;
++	arm_vm_excluded_disk_end = base + size;
++}
++
+ /*
+  * Memory outside the managed span: DRAM below gPhysBase that is too far from the span for the linear page array (a
+  * second bank tens of gigabytes away). The loader lists its free runs in /chosen/darwinboot-memory-outside as
+@@ -642,6 +679,7 @@ arm_vm_excluded_init(boot_args *args)
+ 	arm_vm_excluded_count = count;
+ 	avail_start = (table_pa + count * sizeof(*table) + PAGE_MASK) & ~((pmap_paddr_t)PAGE_MASK);
+ 	arm_vm_excluded_size = arm_vm_excluded_bytes(gPhysBase, span_end);
++	arm_vm_excluded_disk_init();
+ }
+ 
+ /* One (base, size) pair of a device tree property; false past its end. */
+@@ -1874,6 +1912,11 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+ 	if (va < seg_end) {
+ 		arm_vm_page_granular_prot(va, seg_end - va, pa_offset, 1, pte_prot_APX, 1, granule, ARM64_PAGE_UNGUARDED);
+ 	}
++	if (arm_vm_excluded_disk_base >= seg_pa && arm_vm_excluded_disk_end > arm_vm_excluded_disk_base &&
++	    arm_vm_excluded_disk_end - seg_pa <= seg_end - seg_va) {
++		arm_vm_page_granular_prot(seg_va + (arm_vm_excluded_disk_base - seg_pa), arm_vm_excluded_disk_end - arm_vm_excluded_disk_base,
++		    pa_offset, 1, pte_prot_APX, 1, granule, ARM64_PAGE_UNGUARDED);
++	}
+ 	++ptov_index;
+ }
+ 
+-- 
+2.43.0
+

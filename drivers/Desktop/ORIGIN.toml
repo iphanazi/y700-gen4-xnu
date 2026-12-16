@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task K1: the two storage drivers of the desktop collection, for the emulator only. compile.py checks the reference files' digests.
+[NativeVirtioBlock]
+origin = "onepluspad-2pro-macos@403128f pins/kernel-build.lock.toml [builder] = UniXNU-droidvm 854aac2: overlay/droidvm/drivers/NativeVirtioBlock/{NativeVirtioBlock.cpp,NativeVirtioPci.h,LICENSE}, overlay/kext/NativeVirtioBlock.json"
+upstream_sha256 = "41b11abc58a38e42081d317ce8baedc20011ff65799c76fedec6bec8ee3b6c8b"   # NativeVirtioBlock.cpp before the Y700: changes
+changes = "Y700: marks; ported from the same builder's overlay/kext/NativeVirtioBlock.patch (sha256 33c8ec5a...): 30 s timeouts, polling back-off, publish after IOBSD; ours after review: stop() flags and takes the request lock before the reset, a short transfer is an error, the virtio-pci windows are bounds-checked (NativeVirtioPci.h, not used in our QEMU runs)"
+license = "BSD-2-Clause-Patent (LICENSE)"
+
+[NativeRamBlock]
+origin = "onepluspad-2pro-macos@403128f drivers/common/ramblock/NativeRamBlock.cpp, compiled in place (read-only) as reference A's tools/build-support/drivers.py storage_group() does"
+file = "/project/drivers/common/ramblock/NativeRamBlock.cpp"
+sha256 = "28145f8db2c38336c35ed760694a16028e22d1626f6e234f3aa5f6f98fe745c3"
+descriptor = "NativeRamBlock.json: UniXNU-native@2438556 tooling/k27/kext/NativeRamBlock.json without the NativeUfs library"
+stub = "NativeUfsAbsent.cpp (ours): the NativeUfs store calls, answering 'no store'"
+store_bridge = "NativeUfsStoreBridge.cpp (ours, W1): in NativeRamBlockStoreRO/RW instead of the stub; forwards the store calls to Y700UfsStoreRO/RW through the table it publishes (platform function y700-store-ops, Y700UfsStoreOps.h)"

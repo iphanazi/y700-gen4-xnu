@@ -1,0 +1,214 @@
+From be1fd409c8bd0f5efee083585ea202166734100b Mon Sep 17 00:00:00 2001
+From: y700 <y700@localhost>
+Date: Sat, 12 Dec 2026 21:25:45 +0800
+Subject: [PATCH] console: expose live log ring attach/read and panic drain
+ hook for Y700Usb
+
+The idea, a second reader of the kernel log that a USB driver drains, also during
+a panic, is from UNIXNU_elden_TAY@fdd0265 (patches/xnu/elden-usb-console-hook.patch,
+scripts/driver-patches/EldenRecoveryUsbLog.h). No code was taken.
+
+Uses a caller-supplied ring buffer attached by Y700Usb::start() so kernel BSS
+grows by only 24 bytes and zero memory or work is used when y700-usb-console is off.
+---
+ osfmk/console/serial_console.c | 120 +++++++++++++++++++++++++++++++++
+ osfmk/kern/printf.c            |  24 +++++++
+ 2 files changed, 144 insertions(+)
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 88f1e00..85f804e 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -555,6 +555,112 @@ static volatile const uint32_t *panel_reset_regs;
+ static volatile uint8_t *log_copies;
+ static uint32_t log_copies_pos;
+ 
++/*
++ * Y700 USB live console ring (y700-usb-console=1, default off): caller-supplied
++ * power-of-two ring buffer attached by Y700Usb::start(). Zero static buffer in
++ * kernel BSS so the kernel segment layout stays unchanged.
++ */
++static uint8_t *y700_usb_log_buf;
++static uint32_t y700_usb_log_mask;
++static uint64_t y700_usb_log_total;
++
++static void
++y700_usb_log_append(const char *str, uint32_t len)
++{
++	uint8_t *buf = y700_usb_log_buf;
++	if (__probable(buf == NULL) || len == 0) {
++		return;
++	}
++	uint32_t mask = y700_usb_log_mask;
++	uint64_t pos = y700_usb_log_total;
++	for (uint32_t i = 0; i < len; i++) {
++		buf[pos++ & mask] = (uint8_t)str[i];
++	}
++	os_atomic_store(&y700_usb_log_total, pos, release);
++}
++
++uint64_t y700_usb_log_attach(uint8_t *buf, uint32_t cap);
++uint32_t y700_usb_log_read(uint64_t *cursor, uint8_t *dst, uint32_t cap, uint64_t *lost);
++
++uint64_t
++y700_usb_log_attach(uint8_t *buf, uint32_t cap)
++{
++	if (buf == NULL || cap < 4096u || (cap & (cap - 1u)) != 0) {
++		return 0;
++	}
++	boolean_t irq = ml_set_interrupts_enabled(FALSE);
++	while (!os_atomic_cmpxchg(&console_pstore_busy, false, true, acquire)) {
++		if (debug_mode_active() || panic_active()) {
++			ml_set_interrupts_enabled(irq);
++			return 0;
++		}
++	}
++	uint64_t copied = 0;
++	volatile struct pstore_buffer *ps = console_pstore;
++	if (ps != NULL) {
++		uint32_t ring = console_pstore_cap;
++		uint32_t size = ps->size;
++		uint32_t start = ps->start;
++		if (size <= ring && start <= ring) {
++			uint32_t take = MIN(size, cap);
++			uint32_t pos = (start + ring - take) % ring;
++			for (uint32_t i = 0; i < take; i++) {
++				buf[i] = ps->data[pos];
++				if (++pos == ring) {
++					pos = 0;
++				}
++			}
++			copied = take;
++		}
++	} else if (console_pstore_early_len > 0) {
++		uint32_t take = MIN(console_pstore_early_len, cap);
++		uint32_t off = console_pstore_early_len - take;
++		for (uint32_t i = 0; i < take; i++) {
++			buf[i] = console_pstore_early[off + i];
++		}
++		copied = take;
++	}
++	y700_usb_log_mask = cap - 1u;
++	y700_usb_log_total = copied;
++	os_atomic_store(&y700_usb_log_buf, buf, release);
++	os_atomic_store(&console_pstore_busy, false, release);
++	ml_set_interrupts_enabled(irq);
++	return copied;
++}
++
++uint32_t
++y700_usb_log_read(uint64_t *cursor, uint8_t *dst, uint32_t cap, uint64_t *lost)
++{
++	uint8_t *buf = os_atomic_load(&y700_usb_log_buf, acquire);
++	if (buf == NULL || cursor == NULL || dst == NULL || cap == 0) {
++		return 0;
++	}
++	boolean_t irq = ml_set_interrupts_enabled(FALSE);
++	if (!os_atomic_cmpxchg(&console_pstore_busy, false, true, acquire)) {
++		ml_set_interrupts_enabled(irq);
++		return 0;
++	}
++	uint32_t mask = y700_usb_log_mask;
++	uint32_t ring_cap = mask + 1u;
++	uint64_t total = y700_usb_log_total;
++	uint64_t oldest = total > ring_cap ? total - ring_cap : 0;
++	uint64_t pos = *cursor;
++	if (pos < oldest) {
++		if (lost != NULL) {
++			*lost += oldest - pos;
++		}
++		pos = oldest;
++	}
++	uint32_t avail = pos < total ? (uint32_t)MIN(total - pos, (uint64_t)cap) : 0;
++	for (uint32_t i = 0; i < avail; i++) {
++		dst[i] = buf[pos++ & mask];
++	}
++	*cursor = pos;
++	os_atomic_store(&console_pstore_busy, false, release);
++	ml_set_interrupts_enabled(irq);
++	return avail;
++}
++
+ static void
+ log_copies_set(uint32_t pos, uint8_t c)
+ {
+@@ -622,6 +728,7 @@ console_pstore_append(const char *str, uint32_t len)
+ 	buf->start = pos;
+ 	__builtin_arm_dsb(0xf);
+ 	console_pstore_total += len;
++	y700_usb_log_append(str, len);
+ }
+ 
+ static void
+@@ -631,6 +738,19 @@ console_pstore_put(const char *str, int size)
+ 		return;
+ 	}
+ 	if (console_pstore == NULL) {
++		if (y700_usb_log_buf != NULL) {
++			boolean_t irq = ml_set_interrupts_enabled(FALSE);
++			while (!os_atomic_cmpxchg(&console_pstore_busy, false, true, acquire)) {
++				if (debug_mode_active() || panic_active()) {
++					ml_set_interrupts_enabled(irq);
++					return;
++				}
++			}
++			y700_usb_log_append(str, (uint32_t)size);
++			os_atomic_store(&console_pstore_busy, false, release);
++			ml_set_interrupts_enabled(irq);
++			return;
++		}
+ 		/* Only the boot CPU runs until the mapping is installed. */
+ 		for (int i = 0; i < size && console_pstore_early_len < PSTORE_EARLY_BYTES; i++) {
+ 			console_pstore_early[console_pstore_early_len++] = (uint8_t)str[i];
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index 2fc6931..7ae8c13 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -922,6 +922,28 @@ vprintf(const char *fmt, va_list ap)
+ #define sptm_serial_putc(c)
+ #endif
+ 
++typedef void (*y700_usb_panic_drain_fn)(void);
++static y700_usb_panic_drain_fn y700_usb_panic_drain_cb;
++
++void y700_usb_set_panic_drain(y700_usb_panic_drain_fn fn);
++
++void
++y700_usb_set_panic_drain(y700_usb_panic_drain_fn fn)
++{
++	__atomic_store_n(&y700_usb_panic_drain_cb, fn, __ATOMIC_RELEASE);
++}
++
++static inline void
++y700_usb_maybe_panic_drain(char c)
++{
++	if (c == '\n' && panic_active()) {
++		y700_usb_panic_drain_fn fn = __atomic_load_n(&y700_usb_panic_drain_cb, __ATOMIC_ACQUIRE);
++		if (__improbable(fn != NULL)) {
++			fn();
++		}
++	}
++}
++
+ void
+ consdebug_putc(char c)
+ {
+@@ -936,6 +958,7 @@ consdebug_putc(char c)
+ 		/* Use SPTM's serial interface for early serial output. */
+ 		sptm_serial_putc(c);
+ 	}
++	y700_usb_maybe_panic_drain(c);
+ }
+ 
+ void
+@@ -952,6 +975,7 @@ consdebug_putc_unbuffered(char c)
+ 		/* Use SPTM's serial interface for early serial output. */
+ 		sptm_serial_putc(c);
+ 	}
++	y700_usb_maybe_panic_drain(c);
+ }
+ 
+ void
+-- 
+2.43.0
+

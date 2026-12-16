@@ -1,0 +1,39 @@
+From fbf76e0a1e4747c51e969f741f4449e273d6f9ee Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Mon, 14 Dec 2026 08:02:38 +0800
+Subject: [PATCH] arm64: the native drivers' shared lock words, defined once in
+ the kernel
+
+---
+ osfmk/arm64/piano_pm.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index 3fe5772..dae0468 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -3201,3 +3201,21 @@ piano_rpmh_adsp_handover(void)
+ }
+ 
+ #endif /* defined(XNU_VM_GUEST) */
++
++/*
++ * Y700: the lock words the native drivers share, defined once here so that every kext imports the same copy (the collection linker
++ * merges weak definitions only inside one kext, and our collections refuse an instruction that reaches another kext's data; kexts
++ * reach the kernel's). One 32-bit word each, 0 free, else the holder's tag, taken by compare-exchange (the reference's protocols):
++ *   sm8750_gcc_vote_owner   GCC branch-vote and collapse words (0x152000, 0x152008, 0x152020, 0x15214c): Y700A830, Y700Wifi, Y700Touch, Y700Usb
++ *   sm8750_aoss_qmp_owner   the AOSS QMP mailbox 0xc300000 and its IPCC doorbell: Y700A830, Y700Wifi
++ *   sm8750_apps_smmu_owner  apps SMMU 0x15000000 stream and context-bank programming: Y700Wifi, Y700Usb
++ *   piano_wcn_pmu_owner, piano_wcn_rails_state  the WCN7861 PMU rails (PianoWcnRails.h): Y700Wifi (and a Bluetooth driver later)
++ *   piano_spmi_words        the SPMI observer lock and its counts (PianoSpmi.h PianoSpmiWords, 56 bytes): Y700Wifi
++ * sm8750_rpmh_drv2_owner (above) is the DRV-2 word. Nothing in the kernel itself takes these words.
++ */
++volatile uint32_t sm8750_gcc_vote_owner = 0;
++volatile uint32_t sm8750_aoss_qmp_owner = 0;
++volatile uint32_t sm8750_apps_smmu_owner = 0;
++volatile uint32_t piano_wcn_pmu_owner = 0;
++volatile uint32_t piano_wcn_rails_state = 0;
++uint64_t piano_spmi_words[7] = { 0 };
+-- 
+2.43.0
+

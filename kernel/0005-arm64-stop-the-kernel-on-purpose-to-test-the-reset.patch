@@ -1,0 +1,113 @@
+From 992b2928e33c73324dbf7c98af1fc7f6cf7154ba Mon Sep 17 00:00:00 2001
+From: y700 <y700@localhost>
+Date: Fri, 11 Dec 2026 22:07:42 +0800
+Subject: [PATCH] arm64: stop the kernel on purpose to test the reset
+
+---
+ osfmk/arm64/machine_routines.c | 90 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index dee7556..8d54f6e 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2125,6 +2125,96 @@ piano_boot_guard_init(void)
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_boot_guard_init);
+ 
++/*
++ * Y700: reset-test=hang|panic checks, 20 s into the boot, that the board comes back from a kernel that stopped. Needs log-copies=.
++ *   hang : every CPU masks its interrupts and stops. One of them counts the seconds since the last watchdog ping into the page
++ *          behind the log copies (512 equal words, the loader votes and prints them), and resets through PSCI after 90 s in case the
++ *          watchdog did not (so about 31 means the watchdog works, 90 that it does not).
++ *   panic: a plain panic, to see the panic flow's own reset.
++ * With the SMC conduit it needs the watchdog on (piano-reset-after). In the emulator only the 90 s reset can end the hang.
++ */
++#define RESET_TEST_AT_S    20u
++#define RESET_TEST_LIMIT_S 90u
++#define RESET_TEST_PAGE    0x7ef000u    /* behind console/serial_console.c LOG_COPIES_BYTES */
++#define RESET_TEST_WORDS   512u
++static volatile uint32_t *reset_test_beat;
++static bool reset_test_panic;
++static int reset_test_cpu;
++static uint32_t reset_test_sync;
++static thread_call_t reset_test_call;
++
++/* Runs on every CPU with interrupts masked and never returns. */
++__attribute__((noreturn))
++static void
++reset_test_stop(void *arg __unused)
++{
++	(void)ml_set_interrupts_enabled(FALSE);
++	if (cpu_number() == reset_test_cpu) {
++		const uint64_t second = __builtin_arm_rsr64("CNTFRQ_EL0");
++		piano_watchdog_ping();
++		uint64_t last = ml_get_timebase();
++		for (uint32_t beat = 0; beat < RESET_TEST_LIMIT_S;) {
++			if (ml_get_timebase() - last < second) {
++				continue;
++			}
++			last += second;
++			beat++;
++			for (uint32_t i = 0; i < RESET_TEST_WORDS; i++) {
++				reset_test_beat[i] = beat;
++			}
++			__builtin_arm_dsb(0xf);
++		}
++		piano_psci_reset();
++	}
++	for (;;) {
++		__builtin_arm_wfe();
++	}
++}
++
++static void
++reset_test_fire(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	if (ml_psci_conduit == ML_PSCI_CONDUIT_SMC && !piano_watchdog_enabled()) {
++		printf("reset-test: the watchdog is off: no test\n");
++		return;
++	}
++	if (reset_test_panic) {
++		panic("reset-test: a deliberate panic");
++	}
++	printf("reset-test: every CPU stops now; the watchdog resets in 32 s, else PSCI in %u s\n", RESET_TEST_LIMIT_S);
++	delay(300000);
++	reset_test_cpu = cpu_number();
++	(void)cpu_broadcast_xcall(&reset_test_sync, TRUE, reset_test_stop, &reset_test_sync);
++}
++
++static void
++reset_test_init(void)
++{
++	char mode[8] = "";
++	uint64_t base = 0, when;
++	if (!PE_parse_boot_arg_str("reset-test", mode, (int)sizeof(mode))) {
++		return;
++	}
++	reset_test_panic = strcmp(mode, "panic") == 0;
++	if ((!reset_test_panic && strcmp(mode, "hang") != 0) || !PE_parse_boot_argn("log-copies", &base, sizeof(base)) || base == 0 ||
++	    (base & PAGE_MASK)) {
++		printf("reset-test: needs hang or panic, and log-copies=: no test\n");
++		return;
++	}
++	vm_offset_t page = ml_io_map(base + RESET_TEST_PAGE, PAGE_SIZE);
++	if (page == 0) {
++		printf("reset-test: cannot map its page: no test\n");
++		return;
++	}
++	reset_test_beat = (volatile uint32_t *)(page + PAGE_SIZE - RESET_TEST_WORDS * sizeof(uint32_t));
++	reset_test_call = thread_call_allocate_with_options(reset_test_fire, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH,
++	    THREAD_CALL_OPTIONS_ONCE);
++	clock_interval_to_deadline(RESET_TEST_AT_S, NSEC_PER_SEC, &when);
++	thread_call_enter_delayed(reset_test_call, when);
++	printf("reset-test: %s in %u s\n", mode, RESET_TEST_AT_S);
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, reset_test_init);
++
+ /*
+  * k27 0060: piano-rtc=1: the calendar starts from the PMIC RTC (UniXNU-piano docs/drivers/rtc.md). XNU sets the calendar once,
+  * in clock_initialize_calendar() at bsd_init, from PEGetUTCTimeOfDay(). The platform expert here (ArmDTPlatform, an
+-- 
+2.43.0
+

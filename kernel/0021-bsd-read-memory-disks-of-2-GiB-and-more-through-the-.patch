@@ -1,0 +1,63 @@
+From 8a8bdf879eb7849ba3fb9d8732d7d86e3a2b32ea Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Sat, 12 Dec 2026 09:23:26 +0800
+Subject: [PATCH 21/21] bsd: read memory disks of 2 GiB and more through the
+ character device
+
+mdevrw() took the smaller of the request and the rest of the disk as int, so a rest of 2 GiB became negative and a
+read of /dev/rmd0 gave 0 bytes. Compute sizes with 64 bits.
+---
+ bsd/dev/memdev.c | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
+index d24535d..1ae391c 100644
+--- a/bsd/dev/memdev.c
++++ b/bsd/dev/memdev.c
+@@ -242,10 +242,11 @@ mdevrw(dev_t dev, struct uio *uio, __unused int ioflag)
+ 		}
+ 	}
+ 
+-	if (uio->uio_offset > (mdev[devid].mdSize << 12)) {
++	if (uio->uio_offset > ((uint64_t)mdev[devid].mdSize << 12)) {
+ 		count = 0;
+ 	} else {
+-		count = imin(uio_resid(uio), (mdev[devid].mdSize << 12) - uio->uio_offset);
++		/* As 64-bit numbers: imin() makes 2 GiB and more negative, which reads as the end of the disk. */
++		count = (int)MIN((uint64_t)uio_resid(uio), MIN(((uint64_t)mdev[devid].mdSize << 12) - (uint64_t)uio->uio_offset, (uint64_t)INT_MAX & ~4095ULL));
+ 	}
+ 
+ 	status = uiomove64(mdata, count, uio);     /* Move the data */
+@@ -280,16 +281,16 @@ mdevstrategy(struct buf *bp)
+  *	we just return with resid == count.
+  */
+ 
+-	if (blkoff >= (mdev[devid].mdSize << 12)) {                     /* Are they trying to read/write at/after end? */
+-		if (blkoff != (mdev[devid].mdSize << 12)) {              /* Are we trying to read after EOF? */
++	if (blkoff >= ((uint64_t)mdev[devid].mdSize << 12)) {                     /* Are they trying to read/write at/after end? */
++		if (blkoff != ((uint64_t)mdev[devid].mdSize << 12)) {              /* Are we trying to read after EOF? */
+ 			buf_seterror(bp, EINVAL);                                               /* Yeah, this is an error */
+ 		}
+ 		buf_biodone(bp);                                                                /* Return */
+ 		return;
+ 	}
+ 
+-	if ((blkoff + buf_count(bp)) > (mdev[devid].mdSize << 12)) {            /* Will this read go past end? */
+-		buf_setcount(bp, (uint32_t)((mdev[devid].mdSize << 12) - blkoff));  /* Yes, trim to max */
++	if ((blkoff + buf_count(bp)) > ((uint64_t)mdev[devid].mdSize << 12)) {            /* Will this read go past end? */
++		buf_setcount(bp, (uint32_t)(((uint64_t)mdev[devid].mdSize << 12) - blkoff));  /* Yes, trim to max */
+ 	}
+ 	/*
+ 	 * make sure the buffer's data area is
+@@ -434,7 +435,7 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		if (!(mdev[devid].mdFlags & mdInited)) {
+ 			return ENXIO;
+ 		}
+-		*o = ((mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
++		*o = (((uint64_t)mdev[devid].mdSize << 12) + mdev[devid].mdSecsize - 1) / mdev[devid].mdSecsize;
+ 		break;
+ 
+ 	/*
+-- 
+2.43.0
+

@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task WM: the Wi-Fi user space tools/wifi/userland.sh builds on the Mac (docs/wifi-macos.md). Every file is read over ssh from the build
+# host and must have this sha256; nothing is downloaded. drivers/Y700WifiNet/ORIGIN.toml [userland] says why these commits.
+[tools]
+# UniXNU-xiaomipad8pro 5ba8df86d8957842d5f6e7a26b22b492b1e2746e (BSD-2-Clause-Patent), an export on the build host
+root = "y700-macos/out/m0-erhai-full/gpu-source"
+commit = "5ba8df86d8957842d5f6e7a26b22b492b1e2746e"
+[tools.sha256]
+"tooling/native/piano-wifi-supplicant/piano-wifi-supplicant.c" = "bfcfa79683b26318c4e715ba68208391e6484ea2015dd33287d4b14c9908f822"
+"tooling/native/piano-wifi-supplicant/com.unixnu.piano-wifi-supplicant.plist" = "7fc28aa3f793f9e60a1d17261386a9788e9f3cd8acaca2c0e9a19d4d2f4eaa6b"
+"tooling/native/piano-wifi-join/piano-wifi-join.m" = "ef16560bcd371ee62849a9e9d6ef6611d884e41a1051a2569298b98c39e95a70"
+"tooling/native/piano-wifi-join/BootJoin.h" = "afd7b802604dcddbc43d494f0bdca7cc7fb6eecaadf07f4213c8b82749d7d1da"
+"tooling/native/piano-wifi-join/com.unixnu.piano-wifi-join.plist" = "34d04d544ed89a0183fc2365007744af795858d34e3ebff6f70803860280bbba"
+"tooling/native/piano-wifi-controls/piano-wifi-controls.c" = "76b2028475736212e3d426aaed3862d1b34520f50d55d9c27b4e052f153eccb7"
+"tooling/native/piano-wifi-controls/DesktopGate.h" = "1257d3e5a69dd74cf7153505d02d504c5e0cc04681de0612cb0879041d6b1a82"
+"tooling/native/piano-wifi-controls/com.unixnu.piano-wifi-controls.plist" = "d887aee52436f499a1a6cef10e157c08da0a5814e0ab743be9456c2baee3fb9d"
+"tooling/native/piano-wifi-port.c" = "0375224446a69169cf08f1ce6bbc3c811c735410ccddfa748d18110244d86d31"
+"tooling/userland/piano-airportd-kick/piano-airportd-kick.sh" = "53cb2b306d8c2f2c2fac749e6a1a59dd1702b89a2a1767666819f278957c7ded"
+"tooling/userland/piano-airportd-kick/com.unixnu.piano-airportd-kick.plist" = "10dab89e389d77821cae7198ea545ea52196ef3cdbe171f8e25075567dbaf227"
+
+[contract]
+# The kernel's side of the boundary: reference A's drivers/soc/wifi, the same tree as Y700Wifi and Y700WifiNet, fetched whole and checked
+# against drivers/Y700WifiNet/ORIGIN.toml net.tree_sha256. The tools are compiled against its PianoWifi/PianoWifiNet.h and WifiProfile.h
+# (as package/PianoWifi/), and tests/wifinet.sh runs its net-side host tests.
+root = "y700-macos/onepluspad-2pro-macos/drivers/soc/wifi"

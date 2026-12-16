@@ -1,0 +1,112 @@
+From 29914455743e1b8a9b516a227e4face7c3766ae2 Mon Sep 17 00:00:00 2001
+From: y700 <y700@localhost>
+Date: Fri, 11 Dec 2026 22:17:57 +0800
+Subject: [PATCH] arm64: start the secondary CPUs one at a time, with a log
+ line for each step
+
+---
+ osfmk/arm64/cpu.c              | 57 +++++++++++++++++++++++++++++++++-
+ osfmk/arm64/machine_routines.c | 12 +++++++
+ 2 files changed, 68 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 7e5fb63..34d2916 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -944,6 +944,61 @@ init_ctrr_cluster_states(void)
+ }
+ #endif
+ 
++/*
++ * Y700: starts a secondary CPU and waits for it, with a line in the log before and after, so that a saved log names the CPU that
++ * got stuck and how far it came. After one that does not arrive no other is started.
++ */
++extern volatile uint32_t armcpu_smp_step[], armcpu_smp_fail[];    /* ArmCpu.cpp: 4 CPU_ON, 5 in its driver, 6 GIC, 7 running */
++extern volatile int32_t armcpu_smp_psci_rc[];
++extern uint32_t ml_psci_conduit;                                  /* 1 HVC, 2 SMC */
++extern _Atomic uint64_t ml_cpu_up_processors;
++#define SMP_WAIT_MS 5000u
++
++/* PSCI AFFINITY_INFO: 0 the firmware has let the CPU go, 1 it is off, 2 its start is pending */
++static int32_t
++smp_affinity_info(uint64_t mpidr)
++{
++	register uint64_t x0 __asm__("x0") = 0xc4000004ULL;
++	register uint64_t x1 __asm__("x1") = mpidr;
++	register uint64_t x2 __asm__("x2") = 0;
++	register uint64_t x3 __asm__("x3") = 0;
++	if (ml_psci_conduit == 2) {
++		__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
++		    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	} else {
++		__asm__ volatile ("hvc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
++		    "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	}
++	return (int32_t)x0;
++}
++
++static void
++smp_start(int cpu, cpu_data_t *cdp)
++{
++	static int stuck = -1;
++	if (stuck >= 0) {
++		printf("smp: CPU %d not started, because CPU %d is stuck\n", cpu, stuck);
++		return;
++	}
++	printf("smp: CPU %d (MPIDR 0x%x): calling CPU_ON\n", cpu, cdp->cpu_phys_id);
++	PE_cpu_start_internal(cdp->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
++	const int32_t rc = armcpu_smp_psci_rc[cpu];
++	printf("smp: CPU %d: CPU_ON returned %d\n", cpu, rc);
++	bool up = false;
++	uint32_t ms = 0;
++	for (; rc == 0 && ms < SMP_WAIT_MS && !(up = bit_test(os_atomic_load(&ml_cpu_up_processors, acquire), cpu)); ms++) {
++		delay_for_interval(1, NSEC_PER_MSEC);
++	}
++	if (up) {
++		printf("smp: CPU %d arrived after %u ms\n", cpu, ms);
++		return;
++	}
++	stuck = cpu;
++	printf("smp: CPU %d is STUCK after %u ms: in the kernel %s, ArmCpu step %u fail %u\n", cpu, ms,
++	    cdp->cpu_running ? "yes" : "no", armcpu_smp_step[cpu], armcpu_smp_fail[cpu]);
++	printf("smp: CPU %d: AFFINITY_INFO %d\n", cpu, smp_affinity_info(cdp->cpu_phys_id));
++}
++
+ void
+ cpu_start(int cpu)
+ {
+@@ -1015,7 +1070,7 @@ cpu_start(int cpu)
+ #endif
+ #endif /* CONFIG_SPTM */
+ 
+-		PE_cpu_start_internal(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
++		smp_start(cpu, cpu_data_ptr);
+ 
+ 	}
+ }
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index dee7556..f12c515 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3125,6 +3125,18 @@ ml_processor_register(ml_processor_info_t *in_processor_info,
+ 		return KERN_FAILURE;
+ 	}
+ 
++	/*
++	 * Y700: smp-mask=MASK names the CPUs that may start (bit 0 is the boot CPU, which always runs), to bring them up in steps. The
++	 * others stay as they are without sheng-smp. cpus= and cpumask= change the topology instead, and this kernel panics when
++	 * they leave only one kind of cluster.
++	 */
++	uint32_t smp_mask = UINT32_MAX;
++	PE_parse_boot_argn("smp-mask", &smp_mask, sizeof(smp_mask));
++	if (!is_boot_cpu && !bit_test(smp_mask, in_processor_info->log_id)) {
++		printf("smp: CPU %u stays off (smp-mask)\n", in_processor_info->log_id);
++		return KERN_FAILURE;
++	}
++
+ 	if ((unsigned)OSIncrementAtomic((SInt32*)&reg_cpu_count) >= topology_info.num_cpus) {
+ 		return KERN_FAILURE;
+ 	}
+-- 
+2.43.0
+

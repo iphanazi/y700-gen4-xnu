@@ -1,0 +1,295 @@
+--- a/PianoWifi/PianoWifiEthernet.cpp
++++ b/PianoWifi/PianoWifiEthernet.cpp
+@@ -37,6 +37,40 @@
+ #include "PianoWifiNet.h"
+ #include "WifiApple80211.h"   // kSheng*: the UniXNU-sheng binding bits, read where the medium is chosen (below; the class
+                               // that acts on them is included at the end of this file)
++
++// Y700-WM (drivers/Y700WifiNet, docs/wifi-macos.md): our boot arguments. Nothing of this kext starts without y700-wifi-net=1 (the
++// Ethernet-like path: this class, the profile file and the user-space supplicant) or y700-wifi-net=2 (the Wi-Fi menu path:
++// PianoWifi80211 below). Reference A's piano-wifi-* names are read as y700-wifi-* (piano-wifi itself, the level, is WF's
++// y700-wifi=N); piano-wifi-apple80211 is the mode (1 with y700-wifi-net=2, else 0, whatever the boot line says), and
++// y700-wifi-net=2 gives sheng reference A's desktop default 0x7b (tools/build) unless it is given. Every read in this file and in
++// PianoWifi80211.h goes through here.
++namespace y700net {
++inline bool rawArg(const char *name, void *value, int size) { return PE_parse_boot_argn(name, value, size); }
++inline uint32_t mode()
++{
++  uint32_t m = 0;
++  if (!rawArg("y700-wifi-net", &m, sizeof m)) m = 0;
++  return m <= 2 ? m : 0;
++}
++inline bool arg(const char *name, void *value, int size)
++{
++  char mapped[64];
++  const char *use = name;
++  if (!strncmp(name, "piano-wifi", 10) && (name[10] == 0 || name[10] == '-') && strlen(name) + 1 < sizeof mapped) {
++    strlcpy(mapped, "y700-wifi", sizeof mapped);
++    strlcat(mapped, name + 10, sizeof mapped);
++    use = mapped;
++  }
++  // The front end follows the mode alone, so this kext, the core and the setup job (which starts the mode's jobs) always agree.
++  if (!strcmp(use, "y700-wifi-apple80211") && size == (int)sizeof(uint32_t))
++    return (*static_cast<uint32_t *>(value) = mode() == 2 ? 1 : 0), true;
++  if (rawArg(use, value, size)) return true;
++  if (mode() == 2 && size == (int)sizeof(uint32_t) && !strcmp(use, "y700-wifi-sheng"))
++    return (*static_cast<uint32_t *>(value) = 0x7b), true;
++  return false;
++}
++}  // namespace y700net
++#define PE_parse_boot_argn(name, value, size) y700net::arg((name), (value), (size))   // Y700-WM
+ 
+ namespace {
+ constexpr UInt64 kLinkSpeed = 150 * 1000000ULL;      // what a 2.4 GHz link of this chip reaches; macOS shows it, nothing more
+@@ -123,6 +157,12 @@
+ 
+  public:
+   IOWorkLoop *getWorkLoop() const override { return fWorkLoop; }
++  // Y700-WM: without y700-wifi-net neither class of this kext starts (PianoWifi80211's probe reaches this one).
++  IOService *probe(IOService *provider, SInt32 *score) override
++  {
++    if (!y700net::mode()) return nullptr;
++    return IOEthernetController::probe(provider, score);
++  }
+   bool start(IOService *provider) override;
+   void stop(IOService *provider) override;
+   IOReturn getHardwareAddress(IOEthernetAddress *address) override
+--- a/PianoWifi/PianoWifi80211.h
++++ b/PianoWifi/PianoWifi80211.h
+@@ -67,7 +67,10 @@
+ 
+   using State = pianowifi::a80211::State;
+   using Seen = pianowifi::a80211::Seen;
+-  static constexpr unsigned kAttachTickMs = 200, kAttachTicks = 900;   // the ifnet waited for up to 180 s
++  // Y700-WM: 600 s, not reference A's 180 s. configd's InterfaceNamer names a new interface only once IOKit is quiet, which it never
++  // is on the Y700 desk image: it names en0 and this interface at its own time-out, about 240 s after it starts (desk-wifi-join,
++  // 2026-12-14: "no BSD interface after 180 s", then ifnet en2 about 60 s later, never answered). docs/wifi-macos.md 7.3.
++  static constexpr unsigned kAttachTickMs = 200, kAttachTicks = 3000;   // the ifnet waited for up to 600 s
+   static constexpr unsigned kScanDoneMs = 2000;   // a scan answered from the list completes after a short scan's time (sheng:
+                                                   // answered at once, the daemon asks again straight away)
+   static constexpr unsigned kReportMs = 60000;
+@@ -643,14 +646,31 @@
+     return ENXIO;
+   }
+   const bool scanSet = set && (type == kScanReq || type == kScanReqMultiple);
+-  uint32_t directed = 0, scanType = 0xffffffffu;
+-  uint64_t nowNs = 0;
+-  absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
++  ScanAsk ask;   // Y700-WM (WF12): this function's hunks are reference A v0.10.3's (4763145): a hidden network's name asked on the air
+   IOLockLock(fLock);
+   if (scanSet) {
+     refreshScanLocked();
+-    if (type == kScanReq) scanReqInfo(rq, io, directed, scanType);
++    if (type == kScanReq) scanReqInfo(rq, io, ask);
++  }
++  // A scan for a name the list does not name (a network that hides it): its probes go out before the answer, which airportd reads
++  // the moment this returns (CARD_CAPABILITIES bit 46 is not set), so the list it reads has what they heard.
++  int probe = -1;   // -1: answered from the list as it was; else piano_wifi_scan_name's result
++  uint64_t probeMs = 0;
++  bool named = false;
++  if (scanSet && scanAskNeedsProbe(*fState, ask)) {
++    IOLockUnlock(fLock);
++    const uint64_t from = mach_continuous_time();
++    probe = piano_wifi_scan_name(ask.ssid, ask.ssidLength);
++    uint64_t ns = 0;
++    absolutetime_to_nanoseconds(mach_continuous_time() - from, &ns);
++    probeMs = ns / 1000000;
++    IOLockLock(fLock);
++    refreshScanLocked();
++    named = scanListNames(fState->scan, ask);
+   }
++  for (uint32_t i = 0; i < pianowifi::kSsidMax; ++i) ask.ssid[i] = 0;
++  uint64_t nowNs = 0;
++  absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+   fState->nowNs = nowNs;
+   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch);
+   const uint32_t generation = fState->association.generation, result = fState->association.result;
+@@ -718,7 +738,7 @@
+   IOLockUnlock(fLock);
+   if (first) {
+     char extra[64] = "";
+-    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), directed ? ", a directed scan" : "");
++    if (scanSet) snprintf(extra, sizeof extra, "; %u network(s)%s", unsigned(networks), ask.ssidLength ? ", a directed scan" : "");   // Y700-WM (WF12)
+     else if (type == kScanResult && !set) snprintf(extra, sizeof extra, "; cursor %u of %u", unsigned(cursor), unsigned(networks));
+     if (type == kCardCapabilities && !set)
+       note80211("%s: PianoWifiMixedSecurityCaps advertises TKIP bit 1, WPA bit 13, WPA2 bit 14", fIfName);
+@@ -764,13 +784,21 @@
+       if (scanSet)
+         note80211("%s: scan %llu asked by %s[%d]: %s len %u -> %d, scan type %s (%u network(s) in the list%s)", fIfName, serial,
+                   proc, proc_selfpid(), requestName(type), unsigned(length), a.error,
+-                  scanType == 0xffffffffu ? "?" : (scanType == kScanTypeCached ? "3 (the held results)" : "other"),
+-                  unsigned(networks), directed ? ", a directed scan" : "");
++                  // Y700-WM (WF12)
++                  ask.scanType == 0xffffffffu ? "?" : (ask.scanType == kScanTypeCached ? "3 (the held results)" : "other"),
++                  unsigned(networks), ask.ssidLength ? ", a directed scan" : "");
+       else
+         note80211("%s: scan %llu read to its end by %s[%d]: %u record(s) served, the list end answered %d", fIfName, serial, proc,
+                   proc_selfpid(), unsigned(records), a.error);
+     }
+   }
++  // PianoWifiNamedScanV1: every scan that went on the air for a name, whatever the scan-line budget (the name's length only)
++  if (probe != -1)
++    note80211("%s: PianoWifiNamedScanV1 a scan for a name of %u byte(s) the list did not name: the radio's scans -> %d (%s) "
++              "after %llu ms; %u network(s) in the list, the name %s", fIfName, unsigned(ask.ssidLength), probe,
++              probe == 0 ? "ended, the list published" : probe == EIO ? "none of them ran" : probe == ENXIO ? "the radio is not up"
++              : probe == ECANCELED ? "a newer ask, a stop or a join took its place" : probe == ETIMEDOUT ? "no answer in time"
++              : "refused", (unsigned long long)probeMs, unsigned(networks), named ? "in it" : "NOT in it");
+   if (a.effects & kDoScanStarted) scanStarted();
+   return a.error ? a.error : EJUSTRETURN;   // EJUSTRETURN: answered, nothing after this filter runs (ifnet_ioctl makes it 0)
+ }
+--- a/PianoWifi/WifiApple80211.h
++++ b/PianoWifi/WifiApple80211.h
+@@ -266,7 +266,12 @@
+ constexpr uint8_t kCapTkip = 1;  // RSN group cipher 2 (TKIP), confirmed in Associate2.
+ constexpr uint8_t kCapWpa = 13;   // WPA fallback gate, inferred from handle+0x59 bit 5.
+ constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle+0x59 bit 6.
+-constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19};
++// Y700-WM (WF11): two more, from Darwin 27.0's IO80211.framework (Apple80211Associate2, __getMFPCaps, Apple80211IsAuthSelAllowed):
++// bit 52 (handle+0x5e & 0x10) lets airportd read a network's MFPC/MFPR; bit 75 (handle+0x61 & 0x08) allows the SAE selector (with the
++// network's MFPC) and makes a keyed join carry the passphrase (cipher 10) with the PMK beside it (record 0x1d8 length, 0x1dc PMK)
++// instead of the PMK alone. The kernel does SAE and the AKM 6/8 handshake itself (drivers/Y700Wifi Y700WifiSae.h, docs/status/wf11.md).
++constexpr uint8_t kCapMfp = 52, kCapSae = 75;
++constexpr uint8_t kCapBits[] = {kCapTkip, 2, 3, 6, 9, 10, kCapWpa, kCapWpa2, 17, 19, kCapMfp, kCapSae};
+ constexpr uint32_t kCapBytes = 23;
+ constexpr int kErrPowerOff = 82;      // EPWROFF on Darwin: "device power is off"
+ constexpr int kErrNotAssociated = 2;  // ENOENT (sheng's answer for what needs an association)
+@@ -374,7 +379,7 @@
+ 
+ // SCAN_REQ (the parts read; 5528 bytes on 27.3, SCAN_REQ_MULTIPLE 5352): version, BSS type, BSSID, the SSID's length at 16 and
+ // its bytes at 20, the scan type at 0x34 (27.3, as sheng's). Type 3 asks for the results already held: sheng answers it at once
+-// from those, without a scan (kScanTypeCached); the type is read for the log, so one boot shows which type CoreWLAN sends.
++// from those, without a scan (kScanTypeCached); "Join Other Network" sends type 1 with the name. Y700-WM (WF12)
+ constexpr uint32_t kScanReqSsidLengthAt = 16, kScanReqSsidAt = 20, kScanReqTypeAt = 0x34;
+ constexpr uint32_t kScanTypeCached = 3;
+ 
+@@ -863,9 +868,13 @@
+   // (the value a real 27.3 menu join sends: wifi-join8, "h0c 00000008"),
+   // and the 0x10 / 0x40 encodings of the host fixtures.  Reject a keyed
+   // request without one of them and an open request with any.
++  // Y700-WM (WF11): Darwin 27.0's apple80211_authtype_uppertoStr names the bits: 0x10 FT_PSK, 0x40 8021X, 0x400 SHA256_PSK (m2j's
++  // WPA3 network: "h0c 00000400", cipher 6), 0x1000 WPA3_SAE, 0x2000 FT_SAE. SHA256_PSK and the SAE ones are accepted too; they set
++  // the profile's AKM permission (reserved: kY700ProfileAkm6 1, kY700ProfileSae 2), WPA2 requests leave it 0.
+   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
+   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
+-  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40;
++  const bool y700Sha256 = flags == 0x400, y700Sae = flags == 0x1000 || flags == 0x2000;   // Y700-WM (WF11)
++  const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40 || y700Sha256 || y700Sae;
+   if (selector != 1 || (network->key_length ? !wpa2Flags : flags != 0)) {
+     associateProblem(a, kAssociateProblemAuth, layout);
+     zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+@@ -899,17 +908,23 @@
+     bssid = bssid || network->bssid[i] != 0;
+   }
+   if (bssid) p.flags |= PianoWifiProfileBssid;
+-  if (network->key_cipher == 6 && network->key_length == 32) {
++  // Y700-WM (WF11): with card capability 75 airportd sends a WPA2 join's passphrase (cipher 10) and its PMK beside it (the modern
++  // record's 0x1d8: 32, 0x1dc: the PMK); a WPA2 request takes that PMK, as m2j's cipher 6 PMK, so its profile is m2j's byte for byte.
++  // SAE needs the passphrase itself; PSK-SHA256 takes either.
++  const bool y700FallbackPmk = layout == sizeof(AssociateRequest27) && network->key_cipher == 10 && !y700Sae && le32(0x1d8) == 32;
++  const uint8_t *y700Pmk = network->key_cipher == 6 && network->key_length == 32 ? network->key : y700FallbackPmk ? raw + 0x1dc : nullptr;
++  if (y700Pmk) {
+     static const char hex[] = "0123456789abcdef";
+     p.psk_len = 64;
+     for (uint32_t i = 0; i < 32; ++i) {
+-      p.psk[2 * i] = uint8_t(hex[network->key[i] >> 4]);
+-      p.psk[2 * i + 1] = uint8_t(hex[network->key[i] & 0xf]);
++      p.psk[2 * i] = uint8_t(hex[y700Pmk[i] >> 4]);
++      p.psk[2 * i + 1] = uint8_t(hex[y700Pmk[i] & 0xf]);
+     }
+   } else if (network->key_length) {
+     p.psk_len = uint8_t(network->key_length);
+     for (uint32_t i = 0; i < network->key_length; ++i) p.psk[i] = network->key[i];
+   }
++  if (network->key_length) p.reserved = uint8_t((y700Sha256 || y700Sae ? 1u : 0u) | (y700Sae ? 2u : 0u));   // Y700-WM (WF11)
+   const char *problem = piano_wifi_profile_problem(&p, sizeof p);
+   if (problem) {
+     associateProblem(a, kAssociateProblemProfile, layout);
+@@ -983,7 +998,8 @@
+         a.error = kErrPowerOff;
+         return a;
+       }
+-      // The SSID of a directed scan is read for the log only: the answer is the whole list (the radio's own scans hear them all).
++      // Y700-WM (WF12), reference A 4763145: the answer is the whole list. A scan for a name the list did not have went on the air before this, in the kext
++      // (scanAskNeedsProbe): its probe answers are in the list now.
+       s.cursor = 0;
+       s.cacheCleared = false;
+       ++s.scanRequests;
+@@ -1254,22 +1270,54 @@
+   }
+ }
+ 
+-// The SSID length a SCAN_REQ names (0: all networks) and its scan type (0xffffffff: not read — a short buffer or a
+-// SCAN_REQ_MULTIPLE, which has no type field), both for the log; reads the request's buffer through `io`.
+-inline void scanReqInfo(const Req &rq, const UserIo &io, uint32_t &ssidLength, uint32_t &scanType)
++// Y700-WM (WF12): from here to scanAskNeedsProbe reference A v0.10.3 (4763145), unchanged.
++// What a SCAN_REQ asks for that this driver acts on: the name (0 bytes: every network; a name the buffer does not hold whole
++// counts as none) and the scan type (0xffffffff: not read — a short buffer or a SCAN_REQ_MULTIPLE, which has no type field).
++struct ScanAsk {
++  uint32_t ssidLength = 0;
++  uint8_t ssid[kSsidMax] = {};
++  uint32_t scanType = 0xffffffffu;
++};
++
++// Reads the request's buffer through `io`.
++inline void scanReqInfo(const Req &rq, const UserIo &io, ScanAsk &ask)
+ {
+-  ssidLength = 0;
+-  scanType = 0xffffffffu;
++  ask = ScanAsk();
+   uint8_t head[kScanReqTypeAt + 4];
+   if (rq.length < kScanReqSsidAt || detail::copyIn(rq, io, head, sizeof head)) return;
+   auto word = [&head](uint32_t at) {
+     return uint32_t(head[at]) | uint32_t(head[at + 1]) << 8 | uint32_t(head[at + 2]) << 16 | uint32_t(head[at + 3]) << 24;
+   };
+-  ssidLength = word(kScanReqSsidLengthAt);
+-  if (ssidLength > kSsidMax) ssidLength = 0;
+-  if (rq.length >= kScanReqTypeAt + 4) scanType = word(kScanReqTypeAt);
++  const uint32_t length = word(kScanReqSsidLengthAt);
++  if (length <= kSsidMax && rq.length >= kScanReqSsidAt + length) {
++    ask.ssidLength = length;
++    for (uint32_t i = 0; i < length; ++i) ask.ssid[i] = head[kScanReqSsidAt + i];
++  }
++  if (rq.length >= kScanReqTypeAt + 4) ask.scanType = word(kScanReqTypeAt);
+ }
+ 
++// Whether an access point of the list says the name the scan asks for (a network that hides its name says none).
++inline bool scanListNames(const ScanSnapshot &list, const ScanAsk &ask)
++{
++  for (uint32_t i = 0; i < list.count; ++i) {
++    const Bss &b = list.bss[i];
++    if (b.hidden || b.ssidLength != ask.ssidLength) continue;
++    bool same = true;
++    for (uint32_t k = 0; k < ask.ssidLength && same; ++k) same = b.ssid[k] == ask.ssid[k];
++    if (same) return true;
++  }
++  return false;
++}
++
++// A SCAN_REQ the held list cannot answer: it names one network, does not ask for the held results (type 3), the radio is on,
++// and no access point in the list says that name. An access point that hides its name answers only a probe request that
++// carries it, so the kext runs such a scan on the air (WifiNameScan.h) before it answers. Every other scan — every network,
++// the held results, a name the list has — is answered from the list at once, as before.
++inline bool scanAskNeedsProbe(const State &s, const ScanAsk &ask)
++{
++  return s.power && ask.ssidLength && ask.scanType != kScanTypeCached && !scanListNames(s.scan, ask);
++}
++
+ // The user client's request data may ride inside the structure the client passed — kernel memory the kext holds — instead of
+ // at a user address; their macOS-27.3 finding is that copyout of it faults (their EFAULT fix: memcpy). True, and the offset
+ // within [base, base+bytes), when the whole of [at, at+n) lies there; the checks are overflow-safe (an at below base or an
+--- a/PianoWifi/WifiAssocSnapshot.h
++++ b/PianoWifi/WifiAssocSnapshot.h
+@@ -63,6 +63,13 @@
+ int piano_wifi_country(char *alpha2, uint32_t *generation);
+ int piano_wifi_set_country(const char *alpha2);
+ 
++// Y700-WF Y700-WM (WF12): reference A v0.10.3 (4763145).
++// A scan for one network by its name (1 to 32 bytes; a SCAN_REQ naming a network the list does not name): the radio sends
++// probe requests that carry the name and returns 0 once those scans ended and the scan list with their answers is published;
++// EIO when none ran, ENXIO while the radio is not up, ECANCELED when a newer ask, a stop or a join took its place, ETIMEDOUT
++// when the radio did not answer within its own worst case. The name is not logged or kept.
++int piano_wifi_scan_name(const uint8_t *ssid, uint32_t length);
++
+ #ifdef __cplusplus
+ }
+ #endif

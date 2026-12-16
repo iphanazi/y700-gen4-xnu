@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The Data seed recipe of tools/desktop/build.py (reference A's format, image/build_volumes.py). Copy it out of the
+# repository, put a password in, and never commit the copy.
+[settings]
+user = "y700"
+password = ""
+auto_login = true
+skip_setup = true
+language = "en"
+locale = "en_US"
+
+# K1's emulator recipe also had (all optional):
+# disabled = [launchd labels]: first-boot background work that only slows the emulator (see docs/status/k1.md); keep it short.
+# [[file]] entries for E's NativeSoftMetal.bundle (volume "Data", path "Library/GPUBundles/NativeSoftMetal.bundle/Contents/...")
+# and, while debugging, tools/desktop/k1diag.sh with com.y700.k1diag.plist (Library/Scripts, Library/LaunchDaemons; modes 493, 420).
+# and tools/desktop/com.y700.nosleep.plist (Library/LaunchDaemons, mode 420): no display sleep, so no screen lock in the emulator.

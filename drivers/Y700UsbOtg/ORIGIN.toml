@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task U5: where the pieces of Y700UsbOtg come from. Nothing is compiled from a reference checkout.
+
+[reference_a]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "479ada0"
+license = "BSD-2-Clause-Patent"
+files = ["drivers/common/include/Sm8750Spmi.h -> Y700UsbOtgSpmi.cpp (the lock words and protocol, the read and write transactions, the owner channel's place and stride)"]
+
+[unixnu_native]
+repo = "UniXNU-native"
+commit = "db63836a"
+license = "package/PianoPower BSD-2-Clause-Patent; package/PianoUsbHost and the rest GPL-2.0-or-later: register facts only, no code"
+facts = [
+  "package/PianoUsbHost/UsbHostHw.h:229-255: the Type-C block's bits, the repeater's host clock",
+  "docs/drivers/charging-policy.md sections 18-20: the charger blocks' places, each mapped for EE 3 and EE 0",
+  "docs/drivers/usb-host.md:165: who makes 5 V on piano",
+]
+
+[elden]
+repo = "UniXNU_elden"
+commit = "52fa4bf"
+license = "the repository has none, and the document names none: hardware facts only, no code"
+facts = ["docs/archive/pre-cleanup-20261111/CHARGER-ULOG-20261110.md: SC8541 x2, AW35615, the PMIC GPIOs 9 and 10 of this tablet"]
+
+[from_memory]
+facts = ["DCDC +0x40 bit 0, +0x52 bits 2:0, +0x53 bit 1 and the limit table: Linux's qcom_usb_vbus-regulator.c as the author remembers it; NOT checked against its source, NOT known for PMIH0108 (docs/usb-otg-plan.md sections 2.2 and 5 A0)"]
+
+[ours_from_this_repository]
+files = ["drivers/Y700PowerProbe (P1): Y700PowerProbeRead.cpp compiled in as it is, Win.h, Hw.h, Logic.h, the guards, the lock without take-over, build.sh"]
+
+[ours]
+files = ["Y700UsbOtgPolicy.h (the write list)", "Y700UsbOtgSession.h (every decision)", "tests/otg_test.cpp", "compile.py"]

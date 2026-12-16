@@ -1,0 +1,615 @@
+From 06e48ca3192705fa93825e709edc53d4a738198f Mon Sep 17 00:00:00 2001
+From: y700 <y700@localhost>
+Date: Sun, 13 Dec 2026 13:05:23 +0800
+Subject: [PATCH] arm64: y700-wfe=0 and y700-delay-spin-us=N for short waits;
+ y700-delay-test=1 measures them
+
+Busy waits (machine_delay_until: delay/IODelay below the CPU idle latency, and every delay with
+preemption or interrupts off; the lock waits) wait in WFE and count on the counter event stream
+(or the store that clears the exclusive monitor) to end it. If a hypervisor traps WFE and blocks
+the vCPU in it until an interrupt, each of these waits lasts until the next interrupt.
+y700-wfe=0 makes them spin (isb, re-check) instead: machine_delay_until, wait_for_event() (hw
+locks, ticket locks, hw_wait_while_equals, adaptive spins), the pmap disconnect wait,
+copyin_atomic32_wait_if_equals (ulock spin), the debugger and stackshot waits for the other
+CPUs, the serial poll. Idle loop, WFI and stop-for-good loops unchanged.
+
+Before the CPU driver (ArmCpu) registers a CPU its idle latency is 0 and ml_delay_should_spin()
+says block for every delay: a thread delay(10) waits for a timer interrupt, 290 ms in the
+emulator before ArmCpu started (probably K4 IODelay(10) of 614 ms). y700-delay-spin-us=N spins
+through delays shorter than N us until then, as after the registration (ArmCpu reports 20 us).
+Ported in idea from onepluspad-2pro-macos@403128f ArmCpu-park-wfi-latency.patch and
+tb322fc-unixnu-macos@8341b1c package/Tb322fcArmCpu/ArmCpu.cpp (armcpu-idle-latency-us).
+
+y700-delay-test=1 logs ("y700-delay-test:") a delay(10) from a thread started at the early boot,
+and 20 s and 45 s later: CNTKCTL_EL1 and its event stream, ID_AA64ISAR2_EL1.WFxT, the length of
+one WFE, of a thread delay(10) and delay(50), and how soon a WFE on a word ends after another CPU
+stores to it. Without these boot arguments nothing changes.
+---
+ osfmk/arm/locks.h              |  15 +-
+ osfmk/arm/machine_routines.h   |   4 +
+ osfmk/arm/model_dep.c          |  20 +-
+ osfmk/arm/pmap/pmap.c          |   8 +-
+ osfmk/arm/rtclock.c            |  13 ++
+ osfmk/arm64/copyio.c           |  12 ++
+ osfmk/arm64/machine_routines.c | 347 ++++++++++++++++++++++++++++++++-
+ osfmk/kern/kern_stackshot.c    |   4 +-
+ pexpert/arm/pe_serial.c        |   3 +-
+ 9 files changed, 419 insertions(+), 7 deletions(-)
+
+diff --git a/osfmk/arm/locks.h b/osfmk/arm/locks.h
+index e5c898f..f90ff3f 100644
+--- a/osfmk/arm/locks.h
++++ b/osfmk/arm/locks.h
+@@ -112,7 +112,20 @@ extern bool                has_lock_pv;
+ #define LOCK_SNOOP_SPINS_MCS    10
+ #define LOCK_PRETEST            0
+ 
+-#define wait_for_event()        __builtin_arm_wfe()
++/*
++ * Y700: with y700-wfe=0 (arm64_busy_wfe false, osfmk/arm64/machine_routines.c) a lock waiter does not wait in WFE for the
++ * store that clears its exclusive monitor (or for the event stream), it clears the monitor and spins: the caller loads again.
++ * For hypervisors where WFE is trapped and lasts until the next interrupt. Default: WFE, as before.
++ */
++extern bool arm64_busy_wfe;
++#define wait_for_event() ({                                                     \
++	if (__probable(arm64_busy_wfe)) {                                       \
++	        __builtin_arm_wfe();                                            \
++	} else {                                                                \
++	        __builtin_arm_clrex();                                          \
++	        __builtin_arm_isb(ISB_SY);                                      \
++	}                                                                       \
++})
+ 
+ #ifndef __BUILDING_XNU_LIB_UNITTEST__
+ #if SCHED_HYGIENE_DEBUG
+diff --git a/osfmk/arm/machine_routines.h b/osfmk/arm/machine_routines.h
+index d4bb03e..3059335 100644
+--- a/osfmk/arm/machine_routines.h
++++ b/osfmk/arm/machine_routines.h
+@@ -1455,6 +1455,10 @@ bool ml_feature_supported(uint64_t feature_bit);
+ void ml_set_align_checking(void);
+ extern void wfe_timeout_configure(void);
+ extern void wfe_timeout_init(void);
++#ifdef XNU_KERNEL_PRIVATE
++/* Y700: false with the boot argument y700-wfe=0: busy waits spin instead of waiting in WFE (osfmk/arm64/machine_routines.c) */
++extern bool arm64_busy_wfe;
++#endif /* XNU_KERNEL_PRIVATE */
+ #endif /* __arm64__ */
+ 
+ void ml_timer_evaluate(void);
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+index c819599..2fe6387 100644
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -1307,6 +1307,22 @@ DebuggerXCallEnter(
+ 	return KERN_SUCCESS;
+ }
+ 
++/*
++ * Y700: with y700-wfe=0 (arm64_busy_wfe false) the debugger's waits for the other CPUs spin instead of waiting in WFE for
++ * the store that clears the monitor; the loops load again.
++ */
++static inline void
++y700_debugger_wait(void)
++{
++	extern bool arm64_busy_wfe;
++	if (__probable(arm64_busy_wfe)) {
++		__builtin_arm_wfe();
++	} else {
++		os_atomic_clear_exclusive();
++		__builtin_arm_isb(ISB_SY);
++	}
++}
++
+ /*
+  * @function DebuggerXCallReturn
+  *
+@@ -1349,7 +1365,7 @@ DebuggerXCallReturn(
+ 	 */
+ 	while ((os_atomic_load_exclusive(&debug_cpus_spinning, acquire) != 0) &&
+ 	    (max_mabs_time == 0 || current_mabs_time < max_mabs_time)) {
+-		__builtin_arm_wfe();
++		y700_debugger_wait();
+ 		current_mabs_time = mach_absolute_time();
+ 	}
+ 	os_atomic_clear_exclusive();
+@@ -1380,7 +1396,7 @@ wait_while_mp_kdp_trap(bool check_SIGPdebug)
+ 			found_SIGPdebug = true;
+ 			break;
+ 		}
+-		__builtin_arm_wfe();
++		y700_debugger_wait();
+ 	}
+ 	os_atomic_clear_exclusive();
+ 
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index bf74b20..52dd082 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -4069,7 +4069,13 @@ pmap_tte_remove(
+ 					continue;
+ 				}
+ 				if (os_atomic_load_exclusive(&cpu_data->inflight_disconnect, relaxed)) {
+-					__builtin_arm_wfe();
++					if (__probable(arm64_busy_wfe)) {
++						__builtin_arm_wfe();
++					} else {
++						/* Y700 (y700-wfe=0): spin, the loop loads again */
++						os_atomic_clear_exclusive();
++						__builtin_arm_isb(ISB_SY);
++					}
+ 					inflight_disconnect = true;
+ 					continue;
+ 				}
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index a17a07d..6c72ef9 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -534,6 +534,19 @@ machine_delay_until(uint64_t interval,
+ #pragma unused(interval)
+ 	uint64_t now;
+ 
++	if (__improbable(!arm64_busy_wfe)) {
++		/*
++		 * Y700 (y700-wfe=0): a bounded spin. The WFE below relies on the counter's event stream to end it within about a
++		 * microsecond; where that does not happen (a hypervisor that traps WFE and blocks the vCPU in it) one WFE lasts
++		 * until the next interrupt.
++		 */
++		do {
++			__builtin_arm_isb(ISB_SY);
++			now = mach_absolute_time();
++		} while (now < deadline);
++		return;
++	}
++
+ 	do {
+ 		__builtin_arm_wfe();
+ 		now = mach_absolute_time();
+diff --git a/osfmk/arm64/copyio.c b/osfmk/arm64/copyio.c
+index 506754c..f6a5f81 100644
+--- a/osfmk/arm64/copyio.c
++++ b/osfmk/arm64/copyio.c
+@@ -495,6 +495,18 @@ copyin_atomic32_wait_if_equals(const user_addr_t user_addr, uint32_t value)
+ 
+ 	user_addr_t guarded_user_addr = copy_ensure_address_space_spec(map, user_addr);
+ 
++	extern bool arm64_busy_wfe;
++	if (__improbable(!arm64_busy_wfe)) {
++		/* Y700 (y700-wfe=0): one load and a short pause instead of a WFE on the user's word; the caller (ulock's spin) loops */
++		uint32_t current = 0;
++		result = WRAP_COPYIO(USER_ACCESS_READ, map, _copyin_atomic32(guarded_user_addr, &current));
++		if (result == 0 && current != value) {
++			result = ESTALE;
++		}
++		__builtin_arm_isb(ISB_SY);
++		return result;
++	}
++
+ 	return WRAP_COPYIO(USER_ACCESS_READ, map,
+ 	           _copyin_atomic32_wait_if_equals(guarded_user_addr, value));
+ }
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 0d3fab7..dc2cefd 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -184,6 +184,29 @@ SECURITY_READ_ONLY_LATE(int64_t) cluster_offsets[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 
+ SECURITY_READ_ONLY_LATE(static uint32_t) arm64_eventi = UINT32_MAX;
+ 
++/*
++ * Y700: y700-wfe=0 sets this false, set once by wfe_timeout_configure() on the boot CPU before any other CPU starts. The busy
++ * waits (machine_delay_until, the lock waits of wait_for_event(), the pmap's disconnect wait, ulock's spin, the debugger's and
++ * stackshot's waits for the other CPUs, the serial poll) then spin instead of waiting in WFE. The idle loop, WFI and the
++ * "stop here for good" loops are not changed. Default true: Apple's behaviour.
++ */
++SECURITY_READ_ONLY_LATE(bool) arm64_busy_wfe = true;
++static uint32_t y700_wfe_arg = UINT32_MAX;      /* y700-wfe as given, UINT32_MAX: not given */
++static uint64_t y700_cntkctl_at_boot;           /* CNTKCTL_EL1 as the boot CPU found it, before the event stream is set */
++/*
++ * Y700: y700-delay-spin-us=N (1..1000; default 0, Apple's behaviour). While a CPU has no idle latency registered (before the
++ * CPU driver ArmCpu registers it, which reports 20 us), ml_delay_should_spin() says block for every delay, so a 10 us delay
++ * waits for a timer interrupt; before ArmCpu has started, that took 290 ms in the emulator (y700-delay-test's "early" line) and
++ * probably explains K4's IODelay(10) of 614 ms in a driver started that early. With N, such delays shorter than N us spin instead
++ * (machine_delay_until), as they do once the latency is registered. Ported in idea from ArmCpu's reported power gate latency
++ * (onepluspad-2pro-macos@403128f k27 patches/drivers/ArmCpu-park-wfi-latency.patch, tb322fc-unixnu-macos@8341b1c
++ * package/Tb322fcArmCpu/ArmCpu.cpp armcpu-idle-latency-us), which only applies after the registration.
++ */
++static uint32_t y700_delay_spin_us;
++static uint64_t y700_delay_spin_ticks;
++static bool y700_cntkctl_seen;
++static bool y700_dt_enabled;                    /* y700-delay-test=1, parsed in wfe_timeout_configure() before the first capture */
++
+ extern uint32_t lockdown_done;
+ 
+ /**
+@@ -4417,6 +4440,11 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 
+ 	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
+ 
++	if (y700_dt_enabled && !y700_cntkctl_seen) {    /* Y700: y700-delay-test=1 only, the boot CPU's first call, for its log */
++		y700_cntkctl_at_boot = cntkctl;
++		y700_cntkctl_seen = true;
++	}
++
+ 	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
+ 	cntkctl |= CNTKCTL_EL1_EVNTEN;
+ 	cntkctl |= CNTKCTL_EL1_EVENTDIR; /* 1->0; why not? */
+@@ -4498,6 +4526,15 @@ wfe_timeout_configure(void)
+ 	uint64_t        ticks_per_sec, ticks_per_event, events_per_sec = 0;
+ 	uint32_t        bit_index;
+ 
++	/* Y700: y700-wfe=0, busy waits spin instead of waiting in WFE (see arm64_busy_wfe); logged by y700_wfe_log() */
++	if (PE_parse_boot_argn("y700-wfe", &y700_wfe_arg, sizeof(y700_wfe_arg))) {
++		arm64_busy_wfe = y700_wfe_arg != 0;
++	}
++	uint32_t delay_test = 0;                /* Y700: y700-delay-test=1, see y700_dt_run() */
++	if (PE_parse_boot_argn("y700-delay-test", &delay_test, sizeof(delay_test)) && delay_test == 1) {
++		y700_dt_enabled = true;
++	}
++
+ 	if (PE_parse_boot_argn("wfe_events_sec", &events_per_sec, sizeof(events_per_sec))) {
+ 		if (events_per_sec <= 0) {
+ 			events_per_sec = 1;
+@@ -4510,6 +4547,13 @@ wfe_timeout_configure(void)
+ 	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
+ 	ticks_per_event = ticks_per_sec / events_per_sec;
+ 
++	if (PE_parse_boot_argn("y700-delay-spin-us", &y700_delay_spin_us, sizeof(y700_delay_spin_us))) {   /* Y700, see above */
++		if (y700_delay_spin_us > 1000) {
++			y700_delay_spin_us = 1000;
++		}
++		y700_delay_spin_ticks = ticks_per_sec * y700_delay_spin_us / USEC_PER_SEC;
++	}
++
+ 	/* Bit index of next power of two greater than ticks_per_event */
+ 	bit_index = flsll(ticks_per_event) - 1;
+ 	/* Round up to next power of two if ticks_per_event is initially power of two */
+@@ -4540,6 +4584,306 @@ wfe_timeout_configure(void)
+ 	arm64_eventi = bit_index;
+ }
+ 
++/*
++ * Y700: y700-wfe and y700-delay-test.
++ *
++ * y700-wfe=0 is parsed in wfe_timeout_configure() (arm64_busy_wfe); this only logs it, with what the CPU offers.
++ *
++ * y700-delay-test=1 measures short waits 20 s and 45 s after the early boot, from a kernel thread call, and logs them
++ * ("y700-delay-test:" lines). Nothing else changes; each part stops after its count or its time budget:
++ *   wfe          one WFE as it is, whatever y700-wfe says (the hardware's and hypervisor's answer): with the counter's event
++ *                stream it ends within one event period; where it lasts until the next interrupt it takes milliseconds or more
++ *   delay(10)    a thread's 10 us delay: machine_delay_until (WFE, or the spin with y700-wfe=0) while 10 us is below the CPU's
++ *                idle latency (ArmCpu reports 20 us), as a driver's IODelay(10)
++ *   delay(50)    a thread's 50 us delay: above the idle latency, so it blocks on a timer
++ *   early        (once, from a thread started at the early boot) a thread's delay(10) before the CPU driver has registered the
++ *                CPU: its idle latency is still 0, so ml_delay_should_spin() says block, and the delay waits for a timer
++ *                interrupt (K4's IODelay(10) of 614 ms in the emulator ran, probably, in a driver started that early)
++ *   wake         with a second CPU running: how long after another CPU stores to a word a WFE that waits on it (exclusive
++ *                monitor armed, as the lock waits do) ends. The other CPU stores from an IPI, 20 us after it arrives.
++ * Preemption stays enabled (the thread runs at kernel high priority): a WFE that sleeps for long with preemption disabled could
++ * trip the preemption-disable timeout of this DEVELOPMENT kernel. A sample during which the thread moved is dropped.
++ */
++#define Y700_DT_SAMPLES 200
++static uint64_t y700_dt_sample[Y700_DT_SAMPLES];
++static thread_call_t y700_dt_call;
++static uint32_t y700_dt_round;
++static uint64_t y700_dt_boot;           /* mach time of the early boot (y700_wfe_log) */
++static bool y700_dt_wake_lost;          /* an IPI of the wake part never ran: no more wake parts */
++
++struct y700_dt_wake {
++	uint32_t flag;
++	uint64_t stored_at;
++	uint64_t spin;
++} __attribute__((aligned(128)));
++static struct y700_dt_wake y700_dt_wake;
++
++static uint64_t
++y700_dt_ns(uint64_t ticks)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return ns;
++}
++
++/* Sorts the n samples and prints min, median, average and max in microseconds with one decimal. */
++static void
++y700_dt_report(const char *what, uint32_t n, uint32_t asked, const char *note)
++{
++	uint64_t sum = 0;
++	for (uint32_t i = 1; i < n; i++) {
++		uint64_t v = y700_dt_sample[i];
++		uint32_t j = i;
++		while (j > 0 && y700_dt_sample[j - 1] > v) {
++			y700_dt_sample[j] = y700_dt_sample[j - 1];
++			j--;
++		}
++		y700_dt_sample[j] = v;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		sum += y700_dt_sample[i];
++	}
++	if (n == 0) {
++		printf("y700-delay-test: %s: no sample%s\n", what, note);
++		return;
++	}
++	uint64_t mn = y700_dt_ns(y700_dt_sample[0]), md = y700_dt_ns(y700_dt_sample[n / 2]);
++	uint64_t av = y700_dt_ns(sum / n), mx = y700_dt_ns(y700_dt_sample[n - 1]);
++	printf("y700-delay-test: %s: %u of %u, min %llu.%llu us, median %llu.%llu us, avg %llu.%llu us, max %llu.%llu us%s\n",
++	    what, n, asked, mn / 1000, (mn % 1000) / 100, md / 1000, (md % 1000) / 100, av / 1000, (av % 1000) / 100,
++	    mx / 1000, (mx % 1000) / 100, note);
++}
++
++static void
++y700_dt_store(void *arg)
++{
++	struct y700_dt_wake *w = arg;
++	const uint64_t until = mach_absolute_time() + w->spin;
++	while (mach_absolute_time() < until) {
++		__builtin_arm_isb(ISB_SY);
++	}
++	w->stored_at = mach_absolute_time();
++	os_atomic_store(&w->flag, 1, release);
++}
++
++static int
++y700_dt_other_cpu(int self)
++{
++	for (int cpu = 0; cpu <= ml_get_max_cpu_number() && cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *cdp = cpu_datap(cpu);
++		processor_t proc = cdp != NULL ? cpu_to_processor(cpu) : PROCESSOR_NULL;
++		if (cpu != self && proc != PROCESSOR_NULL && proc->state >= PROCESSOR_IDLE &&
++		    (os_atomic_load(&cdp->cpu_flags, relaxed) & (InitState | StartedState)) == (InitState | StartedState) &&
++		    (os_atomic_load(&cdp->cpu_signal, relaxed) & SIGPdisabled) == 0) {
++			return cpu;
++		}
++	}
++	return -1;
++}
++
++static void
++y700_dt_run(thread_call_param_t p0 __unused, thread_call_param_t p1 __unused)
++{
++	uint64_t ms, t0, t1, end;
++	uint32_t n, asked, moved;
++	const uint64_t start = mach_absolute_time();
++	const uint64_t freq = gPEClockFrequencyInfo.timebase_frequency_hz;
++	const uint64_t cntkctl = __builtin_arm_rsr64("CNTKCTL_EL1");
++	const uint64_t isar2 = __builtin_arm_rsr64("S3_0_C0_C6_2");           /* ID_AA64ISAR2_EL1 */
++	const uint64_t eventi = (cntkctl >> CNTKCTL_EL1_EVENTI_SHIFT) & 0xf, evntis = (cntkctl >> 17) & 1;
++	const uint64_t period = (2ULL << eventi) << (evntis ? 8 : 0);          /* counter ticks between two events */
++	char note[128];
++
++	nanoseconds_to_absolutetime(NSEC_PER_MSEC, &ms);
++	y700_dt_round++;
++	if (y700_wfe_arg == UINT32_MAX) {
++		strlcpy(note, " not given", sizeof(note));
++	} else {
++		snprintf(note, sizeof(note), "=%u", y700_wfe_arg);
++	}
++	printf("y700-delay-test: round %u on CPU %d: busy waits %s (y700-wfe%s); idle latency %llu ns; ID_AA64ISAR2_EL1 %#llx (WFxT %llu)\n",
++	    y700_dt_round, cpu_number(), arm64_busy_wfe ? "wait in WFE" : "spin", note, y700_dt_ns(getCpuDatap()->cpu_idle_latency),
++	    isar2, isar2 & ID_AA64ISAR2_EL1_WFxT_MASK);
++	printf("y700-delay-test: counter %llu Hz, CNTKCTL_EL1 %#llx (at boot %#llx): event stream %s, every %llu ticks = %llu ns\n",
++	    freq, cntkctl, y700_cntkctl_at_boot, (cntkctl & CNTKCTL_EL1_EVNTEN) ? "on" : "OFF", period,
++	    freq ? period * NSEC_PER_SEC / freq : 0);
++
++	/* one WFE */
++	asked = Y700_DT_SAMPLES; moved = 0;
++	end = mach_absolute_time() + 300 * ms;
++	for (n = 0; n < asked;) {
++		const int cpu = cpu_number();
++		t0 = mach_absolute_time();
++		__builtin_arm_wfe();
++		t1 = mach_absolute_time();
++		if (cpu == cpu_number()) {
++			y700_dt_sample[n++] = t1 - t0;
++		} else {
++			moved++;
++		}
++		if (t1 >= end) {
++			break;
++		}
++	}
++	snprintf(note, sizeof(note), " (budget 300 ms%s)", moved ? ", some moved" : "");
++	y700_dt_report("wfe", n, asked, note);
++
++	/* delay(10) */
++	asked = Y700_DT_SAMPLES;
++	end = mach_absolute_time() + 300 * ms;
++	for (n = 0; n < asked;) {
++		t0 = mach_absolute_time();
++		delay(10);
++		t1 = mach_absolute_time();
++		y700_dt_sample[n++] = t1 - t0;
++		if (t1 >= end) {
++			break;
++		}
++	}
++	y700_dt_report("delay(10) as a thread", n, asked, arm64_busy_wfe ? " (busy wait: WFE)" : " (busy wait: spin)");
++
++	/* delay(50) */
++	asked = 50;
++	end = mach_absolute_time() + 1000 * ms;
++	for (n = 0; n < asked;) {
++		t0 = mach_absolute_time();
++		delay(50);
++		t1 = mach_absolute_time();
++		y700_dt_sample[n++] = t1 - t0;
++		if (t1 >= end) {
++			break;
++		}
++	}
++	y700_dt_report("delay(50) as a thread", n, asked, " (blocks on a timer when above the idle latency)");
++
++	/* wake: a WFE on a word, another CPU stores to it */
++	const int self = cpu_number(), other = y700_dt_other_cpu(self);
++	if (other < 0 || y700_dt_wake_lost) {
++		printf("y700-delay-test: wake: skipped, %s\n", other < 0 ? "no second CPU running" : "an earlier IPI never ran");
++	} else {
++		uint32_t early = 0, late = 0, failed = 0, skipped = 0, wfes = 0;
++		struct y700_dt_wake *w = &y700_dt_wake;
++		nanoseconds_to_absolutetime(20 * NSEC_PER_USEC, &w->spin);
++		asked = 20; moved = 0;
++		end = mach_absolute_time() + 1000 * ms;
++		for (n = 0; n < asked && mach_absolute_time() < end;) {
++			os_atomic_store(&w->flag, 0, relaxed);
++			w->stored_at = 0;
++			os_atomic_thread_fence(seq_cst);
++			/*
++			 * No move between the check and the IPI (never an IPI to itself). The immediate cross-call never waits for the
++			 * other CPU: a cross-call already outstanding there gives KERN_ALREADY_WAITING at once, where cpu_xcall() would
++			 * spin with interrupts masked and panic at its timeout.
++			 */
++			disable_preemption();
++			const int cpu = cpu_number();
++			const kern_return_t sent = cpu == other ? KERN_NOT_SUPPORTED : cpu_immediate_xcall(other, y700_dt_store, w);
++			enable_preemption();
++			if (sent == KERN_NOT_SUPPORTED) {
++				moved++;
++				continue;
++			}
++			if (sent != KERN_SUCCESS) {             /* skip this sample; pause 100 us before the next, at most 20 skips */
++				const uint64_t pause = mach_absolute_time() + ms / 10;
++				while (mach_absolute_time() < pause) {
++					__builtin_arm_isb(ISB_SY);
++				}
++				if (++skipped >= 20) {
++					break;
++				}
++				continue;
++			}
++			const uint64_t give_up = mach_absolute_time() + 50 * ms;
++			bool waited = false;
++			for (;;) {
++				if (os_atomic_load_exclusive(&w->flag, acquire) != 0) {
++					os_atomic_clear_exclusive();
++					t1 = mach_absolute_time();
++					break;
++				}
++				__builtin_arm_wfe();
++				waited = true;
++				wfes++;
++				if (mach_absolute_time() >= give_up) {
++					os_atomic_clear_exclusive();
++					t1 = 0;
++					break;
++				}
++			}
++			if (t1 == 0) {
++				late++;
++				const uint64_t limit = mach_absolute_time() + 1000 * ms;   /* let the IPI finish before the next, at most 1 s */
++				while (os_atomic_load(&w->flag, acquire) == 0 && mach_absolute_time() < limit) {
++					__builtin_arm_isb(ISB_SY);
++				}
++				if (os_atomic_load(&w->flag, acquire) == 0) {
++					y700_dt_wake_lost = true;
++					failed++;
++					break;
++				}
++				continue;
++			}
++			if (!waited || t1 < w->stored_at) {
++				early++;
++			} else if (cpu != cpu_number()) {
++				moved++;
++			} else {
++				y700_dt_sample[n++] = t1 - w->stored_at;
++			}
++		}
++		snprintf(note, sizeof(note), " (CPU %d stores; %u WFEs, %u stored before the wait, %u over 50 ms, %u moved, %u IPIs refused%s)",
++		    other, wfes, early, late, moved, skipped, failed ? ", an IPI never ran" : "");
++		y700_dt_report("wake after a store", n, asked, note);
++	}
++	printf("y700-delay-test: round %u done in %llu ms\n", y700_dt_round, y700_dt_ns(mach_absolute_time() - start) / NSEC_PER_MSEC);
++	if (y700_dt_round == 1) {
++		clock_interval_to_deadline(25, NSEC_PER_SEC, &end);
++		thread_call_enter_delayed(y700_dt_call, end);
++	}
++}
++
++static void
++y700_dt_early(void *arg __unused, wait_result_t wr __unused)
++{
++	for (int i = 0; i < 4; i++) {
++		const uint64_t latency = getCpuDatap()->cpu_idle_latency;
++		const uint64_t t0 = mach_absolute_time();
++		delay(10);
++		const uint64_t t1 = mach_absolute_time();
++		printf("y700-delay-test: early delay(10) %d, %llu ms after the early boot: took %llu us (idle latency then %llu ns)\n",
++		    i, y700_dt_ns(t0 - y700_dt_boot) / NSEC_PER_MSEC, y700_dt_ns(t1 - t0) / NSEC_PER_USEC, y700_dt_ns(latency));
++	}
++}
++
++static void
++y700_wfe_log(void)
++{
++	if (y700_delay_spin_ticks != 0) {
++		printf("y700-delay-spin-us=%u: until a CPU's idle latency is registered, delays shorter than %u us spin\n",
++		    y700_delay_spin_us, y700_delay_spin_us);
++	}
++	if (y700_wfe_arg != UINT32_MAX) {
++		const uint64_t isar2 = __builtin_arm_rsr64("S3_0_C0_C6_2");
++		printf("y700-wfe: busy waits %s (y700-wfe=%u); FEAT_WFxT %llu (not used)\n",
++		    arm64_busy_wfe ? "wait in WFE, as Apple's" : "spin instead of waiting in WFE", y700_wfe_arg,
++		    isar2 & ID_AA64ISAR2_EL1_WFxT_MASK);
++	}
++	if (!y700_dt_enabled) {
++		return;
++	}
++	uint64_t when;
++	thread_t early;
++	y700_dt_boot = mach_absolute_time();
++	if (kernel_thread_start(y700_dt_early, NULL, &early) == KERN_SUCCESS) {
++		thread_deallocate(early);
++	}
++	y700_dt_call = thread_call_allocate_with_options(y700_dt_run, NULL, THREAD_CALL_PRIORITY_KERNEL_HIGH, THREAD_CALL_OPTIONS_ONCE);
++	clock_interval_to_deadline(20, NSEC_PER_SEC, &when);
++	thread_call_enter_delayed(y700_dt_call, when);
++	printf("y700-delay-test: in 20 s and 45 s\n");
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, y700_wfe_log);
++
+ boolean_t
+ ml_delay_should_spin(uint64_t interval)
+ {
+@@ -4552,7 +4896,8 @@ ml_delay_should_spin(uint64_t interval)
+ 		 * Early boot, latency is unknown. Err on the side of blocking,
+ 		 * which should always be safe, even if slow
+ 		 */
+-		return FALSE;
++		/* Y700: unless y700-delay-spin-us=N asks to spin through delays shorter than N us (see y700_delay_spin_us) */
++		return interval < y700_delay_spin_ticks ? TRUE : FALSE;
+ 	}
+ }
+ 
+diff --git a/osfmk/kern/kern_stackshot.c b/osfmk/kern/kern_stackshot.c
+index 9f59b14..953f968 100644
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -604,7 +604,9 @@ SECURITY_READ_ONLY_LATE(static uint32_t) max_tracebuf_size = SANE_TRACEBUF_SIZE;
+ 	} while (0); /* end kcd_exit_on_error */
+ 
+ #if defined(__arm64__)
+-#define loop_wait_noguard() __builtin_arm_wfe()
++/* Y700: y700-wfe=0 (arm64_busy_wfe false) spins instead of waiting in WFE */
++extern bool arm64_busy_wfe;
++#define loop_wait_noguard() ({ if (__probable(arm64_busy_wfe)) { __builtin_arm_wfe(); } else { __builtin_arm_isb(ISB_SY); } })
+ #elif defined(__x86_64__)
+ #define loop_wait_noguard() __builtin_ia32_pause()
+ #else
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 733eadd..25addca 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -194,7 +194,8 @@ static inline void
+ serial_poll(void)
+ {
+ #if __arm64__
+-	if (!uart_hibernation) {
++	extern bool arm64_busy_wfe;     /* Y700: false with y700-wfe=0, osfmk/arm64/machine_routines.c */
++	if (!uart_hibernation && arm64_busy_wfe) {
+ 		__builtin_arm_wfe();
+ 	}
+ #endif
+-- 
+2.43.0
+

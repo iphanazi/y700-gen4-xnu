@@ -1,0 +1,71 @@
+From abbeb6a34dbb9dc41c5937155e7d5c3d797b472b Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Wed, 16 Dec 2026 01:52:23 +0100
+Subject: [PATCH 41/41] vm: cap 4 KiB compressor pool default and guard kmem
+ fixed claims
+
+Without a vm_compression_limit boot-arg the compressor pool is sized as a
+multiple of physical memory. The native 4 KiB kernel has about 64 GiB of
+kernel VA for that pool, the zone map and all other kmem ranges together,
+so the default alone can make the layout impossible. Limit it to 8 GiB on
+4 KiB XNU_VM_GUEST kernels. An explicit boot-arg and smaller defaults are
+not affected, and the general 192 GiB cap still applies.
+
+kmem_add_extra_claims() subtracted the sum of the fixed claims from the
+size of the largest hole without checking that they fit. Both are unsigned,
+so too many claims wrapped the result to a huge size and the failure showed
+up much later. Panic at that point instead, with both sizes, also when the
+claims fill the hole exactly and leave nothing for the remaining ranges.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ osfmk/vm/vm_compressor.c | 11 +++++++++++
+ osfmk/vm/vm_kern.c       | 10 ++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index f57713e..05c18a8 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -842,6 +842,17 @@ vm_compressor_set_size(void)
+ 			compressor_pool_size = 2ULL * max_mem;
+ 		}
+ 	}
++#if defined(XNU_VM_GUEST) && !defined(__ARM_16K_PG__)
++	/*
++	 * The native 4K kernel has a single VA aperture of about 64G for the
++	 * zone map, this pool and every other kmem range and submap. A default
++	 * scaled from RAM can take most of it and leave no valid layout, so
++	 * hold the default to 8G. A vm_compression_limit boot-arg still wins.
++	 */
++	if (vm_compression_limit == 0 && compressor_pool_size > (8ULL << 30)) {
++		compressor_pool_size = 8ULL << 30;
++	}
++#endif /* defined(XNU_VM_GUEST) && !defined(__ARM_16K_PG__) */
+ 	/*
+ 	 * Cap the compressor pool size to a max of 192G
+ 	 */
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+index e71e45b..184f206 100644
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -3086,6 +3086,16 @@ kmem_add_extra_claims(struct mach_vm_range km_range)
+ 	}
+ 	assert((total_claims & PAGE_MASK) == 0);
+ 
++	/*
++	 * Both sizes are unsigned: without this check an oversized set of fixed
++	 * claims would wrap free_size, and the ranges below would be laid out
++	 * over VA that does not exist. An exact fit leaves them nothing either.
++	 */
++	if (total_claims >= free_size) {
++		panic("kmem_range_init: fixed claims need %#llx bytes, "
++		    "but the largest free hole is %#llx",
++		    total_claims, free_size);
++	}
+ 
+ 	free_size -= total_claims;
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.y700.wifi-setup</string>
+  <key>ProgramArguments</key><array><string>/bin/sh</string><string>/Library/Scripts/y700-wifi-setup.sh</string></array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>

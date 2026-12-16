@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- K5g: /Library/LaunchAgents/com.y700.rotated.plist (root:wheel 0644) with /Library/Application Support/Y700/y700-rotated.js:
+     each user session (the console user) runs it; Y700Touch accepts the console user's setProperties. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.y700.rotated</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/osascript</string>
+    <string>-l</string>
+    <string>JavaScript</string>
+    <string>/Library/Application Support/Y700/y700-rotated.js</string>
+  </array>
+  <key>LimitLoadToSessionType</key><array><string>Aqua</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>

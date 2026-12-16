@@ -1,0 +1,74 @@
+NativeSoftMetal for the Y700 (origin: ORIGIN.toml, licence as the file itself): no compressed surfaces, which SkyLight's software compositor cannot
+write. docs/display.md says how Core Animation decides.
+
+--- a/NativeSoftMetalPlugin.mm
++++ b/NativeSoftMetalPlugin.mm
+@@ -32,6 +32,7 @@
+ //                         insists on a GPU family can be given one without a rebuild
+ //   soft-metal-report=0   do not install the abort reporter below
+ //   soft-metal-fb8=0      leave Core Animation's framebuffer format alone (see "The framebuffer format" below)
++//   soft-metal-bga=1      leave Core Animation's surface compression alone (Y700, see uncompressed() below)
+ // Reports go to stderr ("NativeSoftMetal: <process>: ..."); kernel boot argument stderr-log=1 puts them in the console log, one line per
+ // write and at most 160 bytes a line, so the lines here are short.
+ //
+@@ -290,9 +291,51 @@
+             set(id, false);
+             report("%s: CA option %u %.60s cleared (soft-metal-fb8=0 keeps it)", when, id, option);
+         }
++    }
++}
++
++// Y700: our device tree calls itself Mac17,11, so Core Animation gives a display compressed surfaces ('&BGA'), and SkyLight's software compositor aborts on
++// those. Both preferences are asked once, at the first surface; this bundle should be loaded before that. The debug option is asked for every framebuffer, so it
++// still helps if the preferences came too late. Names and effect as in QuartzCore of macOS 27.0 (docs/display.md).
++static void uncompressed()
++{
++    for (CFStringRef key : {CFSTR("CAEnableIOSurfaceCompression"), CFSTR("CAEnableFramebufferCompression")})
++        CFPreferencesSetAppValue(key, kCFBooleanFalse, kCFPreferencesCurrentApplication);
++    SetOption set = reinterpret_cast<SetOption>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
++    OptionName name = reinterpret_cast<OptionName>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
++    bool done = false;
++    for (unsigned id = 0; set && name && id < kMaxOption && !done; id++) {
++        const char *option = name(id);
++        if (option && !strcmp(option, "CA_DISABLE_FRAMEBUFFER_COMPRESSION")) set(id, done = true);
+     }
++    report("surface compression off: preferences set, CA_DISABLE_FRAMEBUFFER_COMPRESSION %s", done ? "on" : "not found");
+ }
+ 
++// Core Animation's software renderer stops WindowServer on the first layer with a blurred backdrop: prepare_layers_roi asserts that
++// the update's backdrop invalidations are finalized (ogl-layer.cpp line 7151, 26C5035r), and only CARenderUpdateClipBackdropInvalidations
++// finalizes them, which SkyLight's software compositor never calls. Any window brings such a layer, a plain borderless one too.
++// The region-of-interest code with that assertion runs only while occlusion culling is on, so in WindowServer, unless
++// soft-metal-cull=1, the debug option CA_DISABLE_OCCLUSION_CULLING is set. It costs drawing what is hidden, nothing else.
++static void occlusionPolicy()
++{
++    if (bootArgValue("soft-metal-cull", 0)) {
++        report("occlusion culling left on (soft-metal-cull=1): the first blurred backdrop may stop WindowServer");
++        return;
++    }
++    static GetOption get = reinterpret_cast<GetOption>(dlsym(RTLD_DEFAULT, "CAGetDebugOption"));
++    static SetOption set = reinterpret_cast<SetOption>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
++    static OptionName name = reinterpret_cast<OptionName>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
++    if (!get || !set || !name) return;
++    for (unsigned id = 0; id < kMaxOption; id++) {
++        const char *option = name(id);
++        if (!option || strcmp(option, "CA_DISABLE_OCCLUSION_CULLING")) continue;
++        set(id, true);
++        report("CA option %u CA_DISABLE_OCCLUSION_CULLING set %s (soft-metal-cull=1 leaves culling on)", id, get(id) ? "on" : "but still off");
++        return;
++    }
++    report("CA_DISABLE_OCCLUSION_CULLING not found: the first blurred backdrop may stop WindowServer");
++}
++
+ // In WindowServer: 8-bit framebuffers, the only kind SkyLight's software compositor writes. The preference first (Core Animation reads
+ // it when it makes a display's framebuffers), then the debug options now and once a second for a minute, since a display's
+ // framebuffers are made after this bundle is loaded and something may set an option on the way.
+@@ -303,6 +346,8 @@
+         CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+         report("CAEnableDeepFramebuffer set false for this process (soft-metal-fb8=0 leaves it)");
+     }
++    if (!bootArgValue("soft-metal-bga", 0)) uncompressed();
++    occlusionPolicy();
+     coreAnimationOptions("load", clear);
+     static dispatch_source_t timer;
+     static std::atomic<unsigned> ticks;

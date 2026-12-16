@@ -1,0 +1,30 @@
+From d37d9d0759662e4a3e734f1dd970f9f52147cb5b Mon Sep 17 00:00:00 2001
+From: y700 <y700@localhost>
+Date: Fri, 11 Dec 2026 19:13:44 +0800
+Subject: [PATCH] arm64: leave RPMh alone unless system sleep is asked for
+
+---
+ osfmk/arm64/piano_pm.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index d8bb95c..3fe5772 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -3023,11 +3023,11 @@ piano_sleep_format(char *buf, size_t len)
+ static void
+ piano_sleep_init(void)
+ {
+-	piano_rpmh_ensure_init();
+ 	uint32_t on = 0;
+ 	if (!PE_parse_boot_argn("piano-sleep", &on, sizeof(on)) || on != 1) {
+-		return;
++		return;   /* Y700: no RPMh, GCC or DISPCC access on a boot that did not ask for system sleep */
+ 	}
++	piano_rpmh_ensure_init();
+ 	if (ml_psci_conduit != PIANO_CONDUIT_SMC) {
+ 		printf("piano-sleep: PSCI is not through SMC (ADT /psci): native only, system sleep stays off\n");
+ 		return;
+-- 
+2.43.0
+

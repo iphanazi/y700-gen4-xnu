@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The Data seeds and trust caches tools/mkadt.py --desktop accepts with a collection that holds Y700Ufs, as pairs. Each line: SHA-256 of the seed,
+# SHA-256 of its trust cache, then what they are. Add a line only for a seed made by tools/desktop/build.py (a packed Data volume, not a boot disk)
+# and the trust cache made with it (tools/desktop/trust.py). A seed holds an account and settings of its own, so its SHA-256 is another one for
+# everybody: put your pairs into tools/ufs/desktop-seeds.local.sha256 (the same format; git ignores it), above all those with a Wi-Fi profile.
+# Never publish a seed. The pairs below are the ones this port was tested with.
+5f5764e2049cba411c3fa3b1efc539ed8f68827f616569b31cfc9b125bbf5f25 fc0e5d33fccabcb2ca95ee6f001b2a14a6e573483f96573f32fc4e9ab6503fd9 deskfinal2: 24 GiB Data volume, automatic login, no display sleep; Apple's trust caches and NativeSoftMetal
+e2d1178412f5c004309d224a0f02e799c221b7715cc300ee660ab80daba67d34 fc0e5d33fccabcb2ca95ee6f001b2a14a6e573483f96573f32fc4e9ab6503fd9 desk-2: deskfinal2 with seven more first-login agents off
+d6c6621245cd3780c970dad224992c570b7414cc4cf9694686d40f9ddc482865 965964a0f226b88ea9ae9bf5ed881cf0cdbab161be21c5ed23b4d6be4d4c121e deskfinal2 with the Metal bundle NativeAdrenoMetal in /Library/GPUBundles
+daaad15d90bd7dc0c3cb5aa2595dea4521c1d48f94b33580ef2f549d7c8bdfe2 965964a0f226b88ea9ae9bf5ed881cf0cdbab161be21c5ed23b4d6be4d4c121e desk-6: desk-2 with the Metal bundle, a plain wallpaper and no screen saver
+54cad8e64d138a9e83d2df3fc27de3e4da285f6d0ff4f1dd8b6a805223dc9a62 965964a0f226b88ea9ae9bf5ed881cf0cdbab161be21c5ed23b4d6be4d4c121e desk-7s: desk-6 with Remote Login and a fixed address for the USB network
+14f10db7f968539c6e1fa313388ffc7eb483759ff21b78836b68a75339f76efa 965964a0f226b88ea9ae9bf5ed881cf0cdbab161be21c5ed23b4d6be4d4c121e desk-7s2: desk-7s with a router and name servers for the USB network
+395b14ecb01e3b0abf0c6ad371ee0ca259d95b2ecb0aeaffbbbaa1b5385148e8 965964a0f226b88ea9ae9bf5ed881cf0cdbab161be21c5ed23b4d6be4d4c121e desk-7s3a: desk-7s2 with the rotation agent
+95824a181b649eaacc55310323b4f270e7f6cce9fd8226a5272d1a11c9620716 dea2b4bc8b719dfdef46b606ec20d00c8054b8c71c0a71741c6cf9a2f6c62958 desk-7w: desk-7s3a with the Wi-Fi user space
+4935ebe3d1670677ac46724b61387c8116dc626fe21b3f41cd348388277e48dd 83012db668c9a369fae47711f756663e820c28b929aa4afd7b6506b1edf5e9a9 desk-7w1: desk-7w with the Wi-Fi firmware upload
+ab2374c1dad09f968283c029f1c4a0d724afb5f6a8bcaf329d8ebf30256aa86a cd0808a372941409d60ba35a591e1ef44261e7b05ad221cce41c4a8fef461ef5 desk-7w3: desk-7w1 with the later interface-name helper and a touch rotation map; no Wi-Fi profile
+3728628a666e631dcb8e49b34299eb2f00f8001ded8274a1cf3813f97b9bd1cc cd0808a372941409d60ba35a591e1ef44261e7b05ad221cce41c4a8fef461ef5 desk-7k5h: desk-7w3 with the later rotation agent; no Wi-Fi profile
+e7c4ea821f2908d88b864f9c21b65e93bb8da5e67ab78d35da5d53696d69af43 cd0808a372941409d60ba35a591e1ef44261e7b05ad221cce41c4a8fef461ef5 desk-7k5i: desk-7k5h with the Wi-Fi menu agent allowed and its diagnostics; no Wi-Fi profile

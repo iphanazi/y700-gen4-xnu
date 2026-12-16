@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task C1: where the pieces of Y700CpuPerf come from. Reference A's drivers/soc/thermal and UniXNU-native's package/PianoThermal are
+# BSD-2-Clause-Patent (LICENSE, Leo Zhang). Nothing is compiled from the reference checkouts; the ported parts are copied here and cut down.
+
+[reference_a]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"
+files = [
+  "drivers/soc/thermal/Scmi.h -> Y700Scmi.h (Channel::call, header, queryProtocol, describeDomain, parseLevels, addLevel, indexOfKey, levelGet, levelSet, fastestAtMost); the Gate, resync, complete pagination, unique keys and the reply-length check are new",
+  "drivers/soc/thermal/ErhaiThermalBoard.h -> Y700CpuPerfHw.h (kShmemTx 0x17b4e000, kMboxTx 0x17830000, kDoorbell 0x104, TSENS TM windows), each checked against y700-live.dtb (tools/cpuperf/cpucheck.py)",
+  "drivers/soc/thermal/Sm8750Thermal.cpp Region::open, initScmi, scaleCpu (mode 1, fixed) -> Y700CpuPerfIo.cpp (mapping), Y700CpuPerf.cpp (discovery, level choice, set)",
+  "drivers/soc/thermal/Sm8750Thermal.cpp poll() TSENS read (three reads for VALID) -> Y700CpuPerfHw.h tsensDecode, Y700CpuPerfTsens.cpp (VALID only)",
+]
+left_out = "fast channels (PERFORMANCE_DESCRIBE_FASTCHANNEL and their MMIO), the schedutil governor and scheduler callbacks, sysctls, the PMIC ADC (SPMI), the GPU ceiling, the IOPM thermal publication, the halt on a critical trip"
+
+[unixnu_native]
+repo = "lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+files = [
+  "package/PianoThermal/PianoThermal.cpp ring() -> Y700CpuPerfIo.cpp perfRing (barrier, 1 at the doorbell, barrier); peekChannel -> the read-only channel line",
+  "package/PianoThermal/PianoThermal.cpp piano-cpufreq-boost and its back-off (88/90 C, one level down per poll, never up again) -> Y700CpuPerfHw.h Guard (85/90 C at 100 ms)",
+  "docs/drivers/thermal.md section 2 (SCMI/CPUCP/TSENS facts, K90's NCC0/NCC1 tables) -> docs/cpu-dvfs.md",
+]
+
+[k4]
+note = "the clocks are measured by K4's y700-cpu-mhz (drivers/Y700Ufs/Y700CpuClock.cpp, in the same collection), not by this driver"

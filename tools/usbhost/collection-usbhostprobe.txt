@@ -1,0 +1,32 @@
+com.apple.AppleFSCompression.AppleFSCompressionTypeDataless 1.0.0d1
+com.apple.AppleFSCompression.AppleFSCompressionTypeZlib 1.0.0
+com.apple.AppleSystemPolicy 2.0.0
+com.apple.driver.AppleEffaceableStorage 1.0
+com.apple.driver.AppleMobileFileIntegrity 1.0.5
+com.apple.driver.AppleStorageDrivers 564 (no code)
+com.apple.driver.AppleThunderboltEDMService 5.0.3 (no code)
+com.apple.driver.USBStorageDeviceSpecifics 564 (no code)
+com.apple.filesystems.apfs 3288.60.7
+com.apple.filesystems.hfs.kext 753.60.3
+com.apple.filesystems.tmpfs 1
+com.apple.iokit.CoreAnalyticsFamily 1
+com.apple.iokit.IOCryptoAcceleratorFamily 1.0.1
+com.apple.iokit.IOStorageFamily 2.1
+com.apple.kec.corecrypto 27.0
+com.apple.kec.pthread 1
+com.apple.kernel -
+com.apple.kext.AppleMatch 1.0.0d1
+com.apple.kext.CoreTrust 1
+com.apple.kpi.bsd 27.3.0 (no code)
+com.apple.kpi.dsep 27.3.0 (no code)
+com.apple.kpi.iokit 27.3.0 (no code)
+com.apple.kpi.libkern 27.3.0 (no code)
+com.apple.kpi.mach 27.3.0 (no code)
+com.apple.kpi.private 27.3.0 (no code)
+com.apple.kpi.unsupported 27.3.0 (no code)
+com.apple.security.AppleImage4 7.0.0
+com.apple.security.Image4 1.0.0
+com.apple.security.quarantine 4
+com.apple.security.sandbox 300.0
+com.y700.driver.Y700UsbHost 1.0.0
+y700.start.tmpfs 1.0.0 (no code)

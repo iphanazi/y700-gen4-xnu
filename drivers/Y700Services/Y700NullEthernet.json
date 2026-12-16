@@ -1,0 +1,41 @@
+{
+  "name": "Y700NullEthernet",
+  "bundle": "com.y700.driver.Y700NullEthernet",
+  "version": "1.0.0",
+  "objects": "Y700NullEthernet/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IONetworkingFamily": "1.0.0b1",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "Y700NullEthernet": {
+      "CFBundleIdentifier": "com.y700.driver.Y700NullEthernet",
+      "IOClass": "Y700NullEthernet",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOBSD",
+      "IOMatchCategory": "Y700NullEthernet"
+    }
+  },
+  "patch_personalities": {
+    "com.apple.iokit.IOTimeSyncFamily": {
+      "IOTimeSyncRootService": {
+        "IOResourceMatch": "Y700NullEthernet"
+      }
+    }
+  },
+  "vtable": {
+    "class": "Y700NullEthernet",
+    "base": "IOEthernetController",
+    "base_kext": "com.apple.iokit.IONetworkingFamily",
+    "slots": 400,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

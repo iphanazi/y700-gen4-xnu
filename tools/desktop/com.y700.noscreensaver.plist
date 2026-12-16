@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- M1 desk-6: a LaunchAgent (/Library/LaunchAgents) that turns the screen saver off for the logged-in account at every login. The idle
+     time is a per-host value (defaults -currentHost: ~/Library/Preferences/ByHost/com.apple.screensaver.<host UUID>.plist), and the host
+     UUID is not known when the seed is built, so the account writes it itself. Display sleep stays off by com.y700.nosleep. -->
+<dict>
+  <key>Label</key><string>com.y700.noscreensaver</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/defaults</string><string>-currentHost</string><string>write</string><string>com.apple.screensaver</string><string>idleTime</string><string>-int</string><string>0</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict>
+</plist>

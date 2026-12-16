@@ -1,0 +1,41 @@
+From 9b21ea006a4295ef7ea3650f6fe8cf52f33a0094 Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Sat, 12 Dec 2026 10:22:29 +0800
+Subject: [PATCH] vm: take CPUs that could do 52-bit addresses
+
+vm_sanitize_addr_size() assumes 48-bit addresses and, in a DEVELOPMENT kernel, panicked when ID_AA64MMFR2_EL1.VARange said that the
+CPU can do more, as QEMU's -cpu max and Armv8.2-LVA CPUs do. The kernel chooses the size itself (T0SZ_BOOT, 39 bits), so check that
+at compile time and leave the CPU's ability alone.
+---
+ osfmk/vm/vm_sanitize.c | 13 +++++--------
+ 1 file changed, 5 insertions(+), 8 deletions(-)
+
+diff --git a/osfmk/vm/vm_sanitize.c b/osfmk/vm/vm_sanitize.c
+index d1ff7d0..da5a5f0 100644
+--- a/osfmk/vm/vm_sanitize.c
++++ b/osfmk/vm/vm_sanitize.c
+@@ -632,16 +632,13 @@ vm_sanitize_addr_size(
+ 	}
+ 
+ 	if (flags & VM_SANITIZE_FLAGS_CHECK_ADDR_RANGE) {
+-#if defined(__arm64__) && MACH_ASSERT && !__BUILDING_XNU_LIBRARY__
++#if defined(__arm64__) && !__BUILDING_XNU_LIBRARY__
+ 		/*
+-		 * Make sure that this fails noisily if someone adds support for large
+-		 * VA extensions. With such extensions, this code will have to check
+-		 * ID_AA64MMFR2_EL1 to get the actual max VA size for the system,
+-		 * instead of assuming it is 48 bits.
+-		 * This is excluded from unit-test build due to being EL1 only instruction
++		 * What counts here is the address size the kernel programs into TCR_EL1, not the largest one the CPU has
++		 * (ID_AA64MMFR2_EL1.VARange): without it being chosen, a CPU with 52-bit addresses still faults above 48 bits.
+ 		 */
+-		assert((__builtin_arm_rsr64("ID_AA64MMFR2_EL1") & ID_AA64MMFR2_EL1_VARANGE_MASK) == 0);
+-#endif /* defined(__arm64__) && MACH_ASSERT && !__BUILDING_XNU_LIBRARY__ */
++		_Static_assert(T0SZ_BOOT >= 16, "addresses of more than 48 bits need another max_va_bits");
++#endif
+ 		const uint64_t max_va_bits = 48;
+ 		const mach_vm_offset_t va_range_upper_bound = (1ULL << max_va_bits);
+ 		const mach_vm_offset_t va_mask = va_range_upper_bound - 1;
+-- 
+2.43.0
+

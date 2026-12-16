@@ -1,0 +1,8 @@
+SPDX-FileCopyrightText: 2026 the y700-gen4-xnu contributors
+SPDX-FileCopyrightText: Apple Inc. and the authors of the earlier patches (the context lines)
+SPDX-License-Identifier: APSL-2.0
+
+This patch modifies Original Code of Apple's XNU, xnu-12377.121.6 (apple-oss-distributions/xnu ac9718fb1af618d5ce8678d0dc6e8a58f252216f),
+after the patches of onepluspad-2pro-macos 403128f. The modifications are subject to the Apple Public Source License 2.0 (LICENSES/APSL-2.0.txt).
+Modified by the y700-gen4-xnu contributors, 2026-12-12:
+  bsd/dev/memdev.c

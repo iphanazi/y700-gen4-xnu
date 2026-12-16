@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Upstream provenance for drivers/Y700Touch (K5a/K5c/K5d/K5f NT36536 touch, SRAM upload,
+# GPIO162 TLMM falling-edge latch, and absolute-pointer HID).
+#
+# K5d/K5f ported from:
+#   - 5aaee9/tb322fc-unixnu-macos@8341b1c:package/Tb322fcTouch/Tb322fcTouch.cpp
+#   - yzddmr6/onepluspad-2pro-macos@403128f:drivers/board/erhai/touch/Nt36536.cpp
+#   - yzddmr6/onepluspad-2pro-macos@403128f:drivers/common/tlmm/Sm8750TlmmIrq.h
+#   - UNIXNU_elden_TAY@fdd0265:drivers/EldenNovatekTouch/EldenNovatekSpi4.c
+# Vendor firmware novatek_nt36536_lenovo_elden_csot.bin (253952 bytes,
+# sha256 413216d0e8738078414fa681262439ab6d1c181f02974215e0394f102fcc08dc) is NEVER stored
+# in git; compile.py verifies size + SHA-256 and embeds it into out/y700-touch/ at build time.
+
+[geni_spi_and_hid]
+repo = "UniXNU-native"
+license = "BSD-2-Clause-Patent"
+files = [
+  "package/PianoTouch/LICENSE",
+  "package/PianoTouch/GeniSpi.h",
+  "package/PianoTouch/GeniSpi.c",
+  "package/PianoTouch/TouchHid.h",
+  "package/PianoTouch/TouchGesture.h",
+  "package/PianoTouch/PianoTouch.cpp",
+  "package/PianoAuto/TouchRotation.h",
+]
+
+[tb322fc_nt36536]
+repo = "5aaee9/tb322fc-unixnu-macos"
+commit = "8341b1c"
+license = "BSD-2-Clause-Patent"
+files = [
+  "package/Tb322fcTouch/Tb322fcTouch.cpp",
+]
+
+[erhai_nt36536]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f"
+license = "BSD-2-Clause-Patent"
+files = [
+  "drivers/board/erhai/touch/ErhaiBoard.h",
+  "drivers/board/erhai/touch/ErhaiTouch.json",
+  "drivers/board/erhai/touch/Nt36536.cpp",
+  "drivers/common/tlmm/Sm8750TlmmIrq.h",
+]
+
+[tay_elden_touch]
+repo = "UNIXNU_elden_TAY"
+commit = "fdd0265"
+license = "BSD-2-Clause-Patent"
+files = [
+  "drivers/EldenNovatekTouch/EldenNovatekTouch.c",
+  "drivers/EldenNovatekTouch/EldenNovatekTouch.h",
+  "drivers/EldenNovatekTouch/EldenNovatekSpi4.c",
+  "soc/sm8750/include/Sm8750Qup1Resources.h",
+]

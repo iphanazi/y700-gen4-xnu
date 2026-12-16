@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task K4: where the pieces of Y700Ufs come from. The files of both references carry the line SPDX-License-Identifier:
+# BSD-2-Clause-Patent (LICENSE.BSD-2-Clause-Patent has the holders); the folder's own LICENSE, the same in both, is blu-sharky's BSD-2-Clause (LICENSE). Nothing is compiled from the
+# reference checkouts; the ported parts are copied here, cut down to the read-only path.
+
+[reference_a]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"   # not its newer HEAD, which treats the system disk as writable
+files = [
+  "drivers/soc/ufs/Erhai.h -> Y700UfsHw.h (register facts)",
+  "drivers/soc/ufs/SmmuTakeover.h -> Y700UfsSmmu.h (ufsSmmuAddressBits only; the takeover itself is not ported)",
+  "drivers/soc/ufs/RootQueue.h -> Y700UfsHw.h ufsTakeoverRefusal (hostStopQueue's conditions), Y700UfsRead.cpp (hostWaitRegister, hostLinkCommand, hostWakeLink, hostStartQueue)",
+  "drivers/soc/ufs/RootTransportLayout.h -> Y700UfsRead.cpp (slot 0's layout)",
+  "drivers/soc/ufs/RootCommands.h -> Y700UfsRead.cpp (hostPrepareTransfer, hostIssue, hostAwait, hostResponseHeader, hostNop, hostScsi*, hostQueryRead)",
+  "drivers/soc/ufs/TransferPoll.h -> Y700UfsRead.cpp submit() (pollUfsTransfer), Y700UfsHw.h (kUfsFatalStatus)",
+  "drivers/soc/ufs/RootLayout.h -> Y700UfsRead.cpp (rootCrc32, the GPT checks and entry log line), Y700RoManifest.h (the SHNGROOT v1 manifest checks)",
+  "drivers/soc/ufs/RootPublication.h ufsBuildRootPlan -> Y700RoManifest.h (publication order: SystemOS, others, OS)",
+  "drivers/soc/ufs/RootWindowRead.h ufsReadWindow, NativeUfs.cpp NativeUfsBlock (512-byte sectors on 4096-byte blocks) -> Y700RoBlock.cpp doAsyncReadWrite",
+  "drivers/soc/ufs/NativeUfs.cpp -> Y700UfsRead.cpp (hostBringUp's order), Y700UfsHw.h (ufsBusClocksOn)",
+]
+left_out = "every write path (NATIVE_UFS_DATA_WRITES, hostWrite4k, UNMAP, SYNCHRONIZE CACHE incl. the one on sleep), the SMMU takeover (configureStorageStream), START STOP UNIT, GCC/TCSR/GDSC writes (UfsSleepClocks.h, RootPower.h), interrupts, the async queue, block devices"
+
+[tb322fc]
+repo = "5aaee9/tb322fc-unixnu-macos"
+commit = "8341b1ca05da34efff2aca310409618c2f55e164"
+files = [
+  "package/Tb322fcUfs/EldenUfsIdentity.h -> Y700UfsSmmu.h eldenUfsIdentity (verbatim): the read-only check of the inherited SID 0x60 route",
+  "package/Tb322fcUfs/GccUfs.h -> Y700UfsHw.h ufsBusClocksOn (verbatim)",
+  "package/Tb322fcUfs/NativeUfs.cpp NativeUfs::inspect -> Y700UfsProbe.cpp (which controller registers to read, and only with power and bus clocks)",
+  "package/Tb322fcUfs/LunDiscovery.h -> Y700UfsRead.cpp (READ CAPACITY(10) with retries on unit attention)",
+  "package/Tb322fcUfs/RootCommands.h hostScsiIssue -> Y700UfsGate.h (the read-side opcode gate, made the single choke point and without its START STOP UNIT and Data-window exceptions)",
+]
+left_out = "its Data window and data-persist (writable as shipped), the display and Wi-Fi SMMU banks, power management"
+
+[k1_native_virtio_block]
+repo = "this repository, task K1"
+files = [
+  "drivers/Desktop/NativeVirtioBlock.cpp (UniXNU-droidvm 854aac2 overlay/droidvm/drivers/NativeVirtioBlock, with K1's changes) -> Y700RoBlock.cpp (the IOBlockStorageDevice overrides, write protection, short transfers, registration after IOBSD) and Y700RoVirtio.cpp (the virtio-mmio part: reset, features, one split queue, capacity, polled read)",
+  "drivers/Desktop/NativeVirtioPci.h mmioRead/mmioWrite -> Y700RoVirtio.cpp regGet/regPut (plain ldr/str)",
+]
+
+[ours]
+files = ["Y700Ufs.cpp", "Y700UfsProbe.cpp (log lines, order)", "Y700RoBlock.h, the partition device and GPT selection", "../../tools/ufs/mkroblock.sh", "../../tests/roblock.sh", "Y700UfsGate.h", "tests/gate_test.cpp", "compile.py", "build.sh"]

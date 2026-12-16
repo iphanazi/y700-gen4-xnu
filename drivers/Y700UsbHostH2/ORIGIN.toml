@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task U4 H2: where the pieces of Y700UsbHostH2 (and of Y700Usb's hand-off) come from. Reference A is BSD-2-Clause-Patent (its drivers/soc/usb
+# tree, imported from lenzhang/UniXNU-xiaomipad8pro@3365412, per its ORIGIN.toml). Nothing is compiled from the reference checkout; the ported
+# parts are copied here. Read at 403128f (the build host's pin, docs/usb-host-plan.md).
+
+[reference_a]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f"
+files = [
+  "drivers/soc/usb/host/PianoUsbHost/XhciHost.h -> Y700UsbHostXhci.h (hostSwitch, backToDevice, readCaps, ringLayout, xhciReset, xhciInit, xhciRun, submitCommand, nextEvent, ackEvents, noop, drainEvents, portAck, xhciStop: the namespace and constant prefixes, and the changes of the Codex rounds in docs/status/u4.md; portsUp and portReset left out)",
+  "drivers/soc/usb/host/PianoUsbHost/UsbHostHw.h, drivers/soc/usb/PianoDwc3/PianoUsbHw.h -> Y700UsbHostXhci.h (the constants drivers/Y700UsbHost/Y700UsbHostHw.h lacks)",
+  "drivers/soc/usb/host/PianoUsbHost/tests/xhcihost_host.cpp -> tests/h2_test.cpp (the register model and every test but the Apple DMA read-back one)",
+  "drivers/soc/usb/host/PianoUsbHost/PianoUsbHost.cpp -> Y700UsbHostH2.cpp (dmaAlloc, cleanToPoc, KernelHal, the level-5 flow, the port lines and watch, the hand-off asks)",
+  "drivers/soc/usb/PianoDwc3/UsbHandoff.h -> ../Y700Usb/UsbHandoff.h (states and asks; sleep left out)",
+  "drivers/soc/usb/PianoDwc3/PianoDwc3.cpp handoffRelease/handoffPark/callPlatformFunction -> ../Y700Usb/Y700Usb.cpp",
+]
+left_out = "port power and port reset (PORTSC.PP, PR), the SMMU identity bank (D3), UCSI and the PMIC Type-C path (D4/D5), VBUS, the Apple xHCI bridge (H3), port reset and enumeration in the kext"
+
+[ours_from_this_repository]
+files = [
+  "drivers/Y700UsbHost/Y700UsbHostHw.h, Y700UsbHostSurvey.h (task U3: addresses, knownIp, surveySmmu, smmuRoute; included, not copied)",
+  "drivers/Y700UsbHost/build.sh, compile.py, Y700UsbHost.cpp (task U3: build, boot-argument rule, the platform guard)",
+  "drivers/Y700Usb/Y700Usb.cpp rd32/wr32/mapRegion (task K3: the explicit load and store)",
+]
+
+[ours]
+files = ["Y700UsbHostH2Policy.h (the H2 write list)", "Y700UsbHostH2Session.h (ClockLatch, the session and its cleanup, shared with the test)", "waitReady, storeUsbCmd", "walkProtocols, speedName, XhciCaps", "tests/h2_test.cpp testWriteList, testTablet, testProtocols, testFaults, testHandoff", "the session order, its guards and log lines", "compile.py's source audits", "../Y700Usb/UsbHandoff.h HandoffCell, handoffBorrow, handoffDeviceMode, handoffReplayFrom and the log cursor rewind"]

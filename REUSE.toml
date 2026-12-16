@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Licences of the files that cannot carry a line of their own: formats without comments, files that are compared byte for byte, and patches whose text
+# a build script pins. Same meaning as in the REUSE specification 3.3. Who holds what in detail: NOTICE and the LICENSE files in the folders.
+version = 1
+
+[[annotations]]
+path = ["data/collection.txt", "data/collection-graphics.txt", "data/gpu-firmware-pins.json", "data/probe-20261211.txt", "data/retain-20261211.log", "data/y700-memory.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 the y700-gen4-xnu contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]   # what a collection must hold, one bundle a line
+path = ["tools/*/collection-*.txt"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 the y700-gen4-xnu contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]   # launchd jobs and data that go into a volume as they are
+path = ["tools/desktop/com.y700.*.plist", "tools/desktop/screensaver-off.plist", "tools/desktop/touch-rotation-map", "tools/wifi/com.y700.*.plist", "tools/basesystem/minimal-manifest.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 the y700-gen4-xnu contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]   # offsets of fields in Linux's ath12k structures, read from the tablet's own BTF data: facts, no Linux source text
+path = ["tools/linux-capture/ath12k-btf-layouts.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 the y700-gen4-xnu contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]   # compared byte for byte with the copy in the tablet's package (tools/fb-tablet.sh)
+path = ["loader/install.sh", "loader/uninstall.sh", "loader/custom-run.cfg"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 the y700-gen4-xnu contributors"
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]   # kext descriptors; several are the references' with our names
+path = ["drivers/*/*.json"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 Leo Zhang", "2026 the macOS-DroidVM contributors", "2026 yzddMr6 and contributors", "2026 the y700-gen4-xnu contributors"]
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]   # patches to files of the references: their context lines belong to the files' holders
+path = ["drivers/NativeGopDisplay.patch", "drivers/NativeSoftMetal.patch"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 the macOS-DroidVM contributors", "2026 Leo Zhang", "2026 the y700-gen4-xnu contributors"]
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]
+path = ["drivers/Y700Wifi/core.patch", "drivers/Y700WifiNet/net.patch", "tools/wifi/userland.patch"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 Leo Zhang", "2026 yzddMr6 and contributors", "2026 the y700-gen4-xnu contributors"]
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
+
+[[annotations]]   # every file it changes is MIT; the one it adds, Y700Hooks.h, is BSD-2-Clause-Patent
+path = ["drivers/Y700A830/core.patch"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 NativeAdreno contributors", "2026 the y700-gen4-xnu contributors"]
+SPDX-License-Identifier = "MIT AND BSD-2-Clause-Patent"
+
+[[annotations]]   # macOS-DroidVM 11ac316b, overlay/metal/frameworks (the link stub) and the note on the plug-in's origin
+path = ["drivers/NativeSoftMetal/frameworks/IOGPU.framework/IOGPU.tbd", "drivers/NativeSoftMetal/UPSTREAM"]
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2026 the macOS-DroidVM contributors", "2026 Leo Zhang"]
+SPDX-License-Identifier = "BSD-2-Clause-Patent"

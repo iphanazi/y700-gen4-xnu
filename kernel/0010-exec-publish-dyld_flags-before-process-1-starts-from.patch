@@ -1,0 +1,32 @@
+From f18cd9670702d89052cad4dda6b3b86868d3825b Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Sat, 12 Dec 2026 08:25:33 +0800
+Subject: [PATCH] exec: publish dyld_flags= before process 1 starts from a
+ memory root disk
+
+---
+ bsd/kern/kern_exec.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 05b62b6..508b09c 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8827,6 +8827,14 @@ load_init_program(proc_t p)
+ 	/* y700: a memory root disk (rd=md0) is a system of its own, with no SystemOS or Data volume to mount over it */
+ 	extern bool bsd_rooted_ramdisk(void);
+ 	const bool memory_root __unused = bsd_rooted_ramdisk();
++	/*
++	 * y700: dyld_flags= reaches the commpage, where dyld reads it, only when the sysctl is written: too late for process 1. With a
++	 * memory root disk, whose volume has no boot manifest to check, dyld_flags=8 makes dyld skip Ignition, as for the SystemOS above.
++	 */
++	if (memory_root && dyld_flags) {
++		commpage_update_dyld_flags(dyld_flags);
++		printf("y700: dyld_flags 0x%llx for process 1\n", dyld_flags);
++	}
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	boot_progress_stage("SystemOS mount enter");
+ 	int cache_error = memory_root ? 0 : native_owner_cache_prepare(p, (user_addr_t)scratch_addr, &init_envp);
+-- 
+2.43.0
+

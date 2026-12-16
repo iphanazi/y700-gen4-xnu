@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Provenance of all pure-software desktop service drivers in drivers/Y700Services/.
+# Every file is ported from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent) at commit 403128f.
+
+[Y700NullEthernet]
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"
+path = "drivers/common/network/PianoNullEthernet/PianoNullEthernet.cpp"
+upstream_sha256 = "d3ef7b703f6631ed4f048a464732cfdbcec0dbfc8ab255aad39d98fbd3246bc2"
+descriptor_origin = "UniXNU-native@2438556c77c90c22c7b76e57eb8b40c44b35f1af:tooling/k27/kext/PianoNullEthernet.json"
+descriptor_sha256 = "01634914c26fc4a2ba3e3ab688f9412a79a01564374da338f35881eead557774"
+license = "BSD-2-Clause-Patent"
+changes = "Renamed to Y700NullEthernet, added y700-svc-enet boot-arg toggle (default 1), Y700Services: log prefix, fixed local fallback MAC 02:59:37:30:30:01"
+
+[Y700SoftwareAES]
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"
+path = "drivers/common/crypto/NativeAES.cpp"
+upstream_sha256 = "c440d535879a90be5078d8339ec01e57693951a8e818b344cdc8ca90cc5981b6"
+header_path = "drivers/common/crypto/OriginalAESABI.h"
+header_sha256 = "2b3f65a6244a20b23429725d16cdff87e36331602b893e863ebc44578a74dcf7"
+descriptor_path = "drivers/common/crypto/SoftwareAES.json"
+descriptor_sha256 = "0916aab4f0e29044c93a7c774dbb089661a11038d5f522ee570f8a97e2762267"
+upstream_root = "https://github.com/UniXNU/SoftwareAES@e060206f9128b40569edf12b46991828fa4633d3"
+license = "BSD-2-Clause-Patent"
+changes = "Added y700-svc-aes boot-arg toggle (default 1) and Y700Services: startup/KAT log lines"
+
+[Y700KeyStore]
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"
+path = "drivers/common/platform/KeyStoreStandIn.cpp"
+upstream_sha256 = "e882bc69db7958408decbd5f6fefc600c45475b1a7aa8b57ea0a25d846ba5f43"
+sep_path = "drivers/common/platform/SepManagerStandIn.cpp"
+sep_sha256 = "5b88aea20423d5c0ac1f46fcbd92304e9b1addecb713fe57340dccea1c69f182"
+upstream_root = "https://github.com/UniXNU/AppleKeyStoreState@58e5461ed3b751e4c91426b72d8686419abe9550"
+license = "BSD-2-Clause-Patent"
+changes = "Added y700-svc-aks (default 1) and y700-svc-aks-sls (default 3) boot-arg toggles, aks/aks-sls properties, and Y700Services: log lines"

@@ -1,0 +1,95 @@
+From fc06e8d343b43506df3806ce374798363cdf9361 Mon Sep 17 00:00:00 2001
+From: y700 <y700@localhost>
+Date: Sat, 12 Dec 2026 08:21:44 +0800
+Subject: [PATCH] console: keep 16 voted copies of the log across a reset on
+ the Y700
+
+---
+ osfmk/console/serial_console.c | 57 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 57 insertions(+)
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index fa17f99..88f1e00 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -541,6 +541,61 @@ static uint64_t console_pstore_total;         /* bytes appended since boot: cons
+ static volatile const uint32_t *panel_reset_regs;
+ #endif
+ 
++/*
++ * Y700: a reset of this board leaves DRAM unrefreshed long enough for about one bit in 25 to decay, mostly from 1 to 0.
++ * log-copies=BASE keeps 16 copies of the console in LOG_COPIES_BYTES from BASE, every second one inverted, so a reader can
++ * recover each bit by vote. Each copy holds the first LOG_HEAD bytes of the log, then a ring of its latest bytes, whose end
++ * is marked by LOG_GAP zero bytes.
++ */
++#define LOG_COPIES       16u
++#define LOG_COPY_BYTES   0x7ef00u
++#define LOG_HEAD         0x20000u
++#define LOG_GAP          8u
++#define LOG_COPIES_BYTES (LOG_COPIES * LOG_COPY_BYTES)
++static volatile uint8_t *log_copies;
++static uint32_t log_copies_pos;
++
++static void
++log_copies_set(uint32_t pos, uint8_t c)
++{
++	for (uint32_t i = 0; i < LOG_COPIES; i++) {
++		log_copies[i * LOG_COPY_BYTES + pos] = (i & 1) ? (uint8_t)~c : c;
++	}
++}
++
++static void
++log_copies_put(uint8_t c)
++{
++	if (log_copies == NULL || c == 0) {
++		return;
++	}
++	log_copies_set(log_copies_pos, c);
++	if (++log_copies_pos == LOG_COPY_BYTES) {
++		log_copies_pos = LOG_HEAD;
++	}
++	if (log_copies_pos >= LOG_HEAD) {
++		log_copies_set(LOG_HEAD + (log_copies_pos - LOG_HEAD + LOG_GAP - 1) % (LOG_COPY_BYTES - LOG_HEAD), 0);
++	}
++}
++
++static void
++log_copies_init(void)
++{
++	uint64_t base = 0;
++	if (!PE_parse_boot_argn("log-copies", &base, sizeof(base)) || base == 0 || (base & PAGE_MASK) ||
++	    base > UINT64_MAX - LOG_COPIES_BYTES) {
++		return;
++	}
++	log_copies = (volatile uint8_t *)ml_io_map(base, round_page(LOG_COPIES_BYTES));
++	for (uint32_t i = 0; log_copies != NULL && i < LOG_COPIES; i++) {
++		volatile uint64_t *q = (volatile uint64_t *)(log_copies + (size_t)i * LOG_COPY_BYTES);
++		uint64_t fill = (i & 1) ? ~0ULL : 0ULL;
++		for (uint32_t j = 0; j < LOG_COPY_BYTES / sizeof(uint64_t); j++) {
++			q[j] = fill;
++		}
++	}
++}
++
+ static void
+ console_pstore_append(const char *str, uint32_t len)
+ {
+@@ -556,6 +611,7 @@ console_pstore_append(const char *str, uint32_t len)
+ 	}
+ 	for (uint32_t i = 0; i < len; i++) {
+ 		buf->data[pos++] = (uint8_t)str[i];
++		log_copies_put((uint8_t)str[i]);
+ 		if (pos == cap) {
+ 			pos = 0;
+ 		}
+@@ -691,6 +747,7 @@ console_pstore_init(void)
+ 		buf->start = size;
+ 	}
+ 	console_pstore = buf;
++	log_copies_init();
+ 	console_pstore_append((const char *)console_pstore_early, console_pstore_early_len);
+ #if __arm64__
+ 	uint64_t panel_reg = 0;
+-- 
+2.43.0
+

@@ -1,0 +1,24 @@
+{
+  "name": "Y700UsbHostH2",
+  "bundle": "com.y700.driver.Y700UsbHostH2",
+  "version": "1.0.0",
+  "objects": "Y700UsbHostH2/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "Y700UsbHostH2": {
+      "CFBundleIdentifier": "com.y700.driver.Y700UsbHostH2",
+      "IOClass": "Y700UsbHostH2",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Y700UsbHostH2"
+    }
+  }
+}

@@ -1,0 +1,2238 @@
+--- a/PianoWifi/PianoWifi.cpp
++++ b/PianoWifi/PianoWifi.cpp
+@@ -103,9 +103,13 @@
+ #include "WifiPbl.h"
+ #include "WifiProfile.h"
+ #include "WifiRddm.h"
++#include "Y700WifiDump.h"   // Y700-WF (WF5): the readable text of the crash dump
++#include "Y700WifiShadow.h"   // Y700-WF (WF6): Linux's shadow registers
+ #include "WifiSmmuWindow.h"
+ #include <Sm8750SmmuLock.h>
+ #include "WifiSta.h"
++#include "WifiNameScan.h"   // Y700-WF (WF12): reference A v0.10.3 (4763145): the menu's scan for a hidden network's name
++#include "Y700WifiDhcpSeen.h"   // Y700-WF (WF12)
+ #include "WifiAssocSnapshot.h"
+ #include "WifiUserControl.h"
+ #include "WifiSurvey.h"
+@@ -116,6 +120,16 @@
+ using namespace pianowifi;
+ 
+ namespace { WifiUserControl gUserControl; WifiBootPower gBootPower; }
++// Y700-WF: the board glue (drivers/Y700Wifi/Y700WifiBoard.cpp): the level from y700-wifi=N, the elden hooks of 5aaee9's port.
++extern "C" uint32_t y700_wifi_level(void);
++extern "C" void y700_wifi_before_rails(void);
++extern "C" void y700_wifi_after_power(void);
++extern "C" void y700_wifi_ladder_end(int level, int failed, int stage);
++extern "C" int y700_wifi_firmware_builtin(void);   // Y700-WF: 1 when the holder kexts serve the firmware (Y700WifiFirmware.cpp)
++extern "C" uint32_t y700_wifi_tunable(const char *name, uint32_t fallback);   // Y700-WF: the allow-listed tunables (Y700WifiBoard.cpp)
++extern "C" uint32_t y700_wifi_shadow(void);   // Y700-WF (WF6): 1 unless y700-wifi-shadow=0 (Y700WifiBoard.cpp)
++extern "C" void read_random(void *buffer, unsigned numBytes);   // Y700-WF (WF11): SAE's rand and mask, the SNonce (the kernel's RNG)
++static void y700Random(uint8_t *out, size_t n) { read_random(out, unsigned(n)); }   // Y700-WF (WF11): its one use
+ 
+ extern "C" {
+ // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
+@@ -153,14 +167,15 @@
+ 
+ uint32_t bootArg(const char *name, uint32_t fallback)
+ {
+-  uint32_t v = fallback;
+-  if (!PE_parse_boot_argn(name, &v, sizeof v)) v = fallback;
+-  return v;
++  // Y700-WF: no piano-wifi-* tunable is read. Four are allow-listed (Y700WifiLevel.h y700WifiTunable): apple80211 and native-boot
++  // follow y700-wifi-net (2: 1, else 0, as Y700WifiNet's kext), en0 is y700-wifi-en0, phy is y700-wifi-phy (WF10, default 3); every
++  // other one is its fallback.
++  return y700_wifi_tunable(name, fallback);
+ }
+ 
+ void readArgs()
+ {
+-  gArgs.level = bootArg("piano-wifi", 0);
++  gArgs.level = y700_wifi_level();   // Y700-WF: y700-wifi=N (0..8 in this build), never piano-wifi
+   gArgs.spmi = bootArg("piano-wifi-spmi", 0);
+   gArgs.smmu = bootArg("piano-wifi-smmu", 1);
+   gArgs.cmddb = bootArg("piano-wifi-cmddb", 1);
+@@ -185,10 +200,10 @@
+   gArgs.dmaMib &= ~1u;   // whole 2 MiB blocks: the window's own mapping (piano-wifi-iova) maps it in blocks of that size
+   gArgs.fwTimeoutMs = bootArg("piano-wifi-fwtimeout", 20000);
+   if (gArgs.fwTimeoutMs < 1000 || gArgs.fwTimeoutMs > 60000) gArgs.fwTimeoutMs = 20000;
+-  gArgs.iova = bootArg("piano-wifi-iova", 0);
++  gArgs.iova = bootArg("piano-wifi-iova", 1);   // Y700-WF: the 32-bit window by default (piano's level 4 needed it; refA runs with it)
+   // Level 6 needs the firmware's radio running, which is what level 5's last three messages do.
+   gArgs.mode = bootArg("piano-wifi-mode", gArgs.level >= 6 ? 1 : 0);
+-  gArgs.shadow = bootArg("piano-wifi-shadow", 0);
++  gArgs.shadow = y700_wifi_shadow() == 1 ? 1u : 0u;   // Y700-WF (WF6): Linux's shadow register list (Y700WifiShadow.h)
+   gArgs.qmiTimeoutMs = bootArg("piano-wifi-qmitimeout", kWlfwTimeoutMs);
+   if (gArgs.qmiTimeoutMs < 1000 || gArgs.qmiTimeoutMs > 60000) gArgs.qmiTimeoutMs = kWlfwTimeoutMs;
+   gArgs.wmiTimeoutMs = bootArg("piano-wifi-wmitimeout", kWmiTimeoutMs);
+@@ -336,7 +351,7 @@
+   // rate's ceiling), 1 HT, 2 HT and VHT; what the network offers decides the rest (WifiHtVht.h). The root-only sysctl
+   // machdep.piano_wifi_phy changes it at run time and makes the station join again with it.
+   gArgs.phy = bootArg("piano-wifi-phy", 0);
+-  if (gArgs.phy > kPhyHe) gArgs.phy = 0;
++  if (gArgs.phy > kPhyHe && gArgs.phy != kY700PhyHt20) gArgs.phy = 0;   // Y700-WF (WF12): 4 is HT at 20 MHz
+   // piano-wifi-rxba=N (boot 10s, WifiBa.h): the access point's block-ack requests (it asks for them on an HT or VHT association,
+   // none on a legacy one): 0 not answered (boot 10r), 1 accepted without A-MSDUs (the default), 2 declined, 3 accepted with
+   // A-MSDUs as asked; machdep.piano_wifi_rxba changes it at run time (the station joins again). piano-wifi-reopool=0: every
+@@ -678,7 +693,8 @@
+ }
+ void spmiWr(void *, Window w, uint32_t off, uint32_t value)
+ {
+-  if (w != Window::obsv || off % kObsvStride != kObsvCmd || off >= kSpmiObsvBytes || (value >> 27) != kOpExtReadL) {
++  // Y700-WF: no observer command at stage 1
++  if (gArgs.level < 2 || w != Window::obsv || off % kObsvStride != kObsvCmd || off >= kSpmiObsvBytes || (value >> 27) != kOpExtReadL) {
+     ++gSpmiRefused;
+     return;
+   }
+@@ -1017,6 +1033,11 @@
+ 
+ void hwWrite(void *, unsigned win, uint32_t off, uint32_t value, const char *what)
+ {
++  if (gArgs.level < 2) {   // Y700-WF: stage 1 is read only; any write reaching here is refused and counted
++    ++gBadAccess;
++    note("Y700-WF: stage 1 refused a write: %s +%#x = %08x (%s)", win < kWinCount ? gWin[win].name : "?", off, value, what);
++    return;
++  }
+   if (win >= kWinCount || !gWin[win].va || (off & 3) || off + 4 > gWin[win].bytes) {
+     ++gBadAccess;
+     note("refused a write outside the %s window: +%#x = %08x (%s)", win < kWinCount ? gWin[win].name : "?", off, value, what);
+@@ -1097,20 +1118,25 @@
+ 
+ // The GCC vote words and the collapse word are read-modify-written under A830's lock word (PianoTouch's protocol: 10 us steps, at
+ // most 50 ms; a holder that keeps it longer than that is reported and the update goes ahead, as the bits are only ever set).
++uint32_t gVoteWaits;   // Y700-WF: the last take's waits, logged after the release
+ int hwVoteLock(void *, int take)
+ {
+   if (!take) {
+     lockRelease(&sm8750_gcc_vote_owner);
++    if (gVoteWaits) note("GCC vote lock: it was taken after %u waits of %u us", gVoteWaits, kLockStepUs);
++    gVoteWaits = 0;
+     return 0;
+   }
+   uint32_t waits = 0;
+   if (lockAcquire(&sm8750_gcc_vote_owner, &waits, 5000)) {
+-    if (waits) note("GCC vote lock taken after %u waits of %u us", waits, kLockStepUs);
++    gVoteWaits = waits;   // Y700-WF: nothing logged while the word is held
+     return 0;
+   }
+-  note("GCC vote lock held by %#x for 50 ms: the votes are set anyway (bits are only ever set)",
++  // Y700-WF: fails closed (Codex lock-word review P1): without the kernel's word no vote is changed; the caller's level fails (or a
++  // power-down leaves its clocks voted on), and the line says who held it.
++  note("GCC vote lock held by %#x for 50 ms: no vote changed, the step fails (Y700-WF)",
+        __atomic_load_n(&sm8750_gcc_vote_owner, __ATOMIC_ACQUIRE));
+-  return 0;
++  return 1;
+ }
+ 
+ // ---- one RPMh transaction on apps DRV-2, under the DRV-2 lock (the protocol of PianoA830's Sm8750Rpmh.h, as PianoPower and
+@@ -1181,6 +1207,7 @@
+ int rpmhSend(const char *resource, uint32_t base, const VrmCmd *cmds, unsigned count, uint16_t ppid = 0, uint32_t *applied = nullptr)
+ {
+   if (!base || !cmds || !count || count > 3) return -22;
++  if (gArgs.level < 2) return -1;   // Y700-WF: no RPMh at stage 1
+   const uint64_t taken = nowUs();
+   int rc = 0;
+   VrmCmd needed[3];
+@@ -1295,8 +1322,10 @@
+ unsigned wcnPutOwners() { return piano_wcn_rails_put(&gWcn.rails, PIANO_WCN_WLAN | (gArgs.release ? unsigned(PIANO_WCN_RELEASE) : 0u)); }
+ void wcnPut() { (void)wcnPutOwners(); }
+ // Collapse PCIe0 and its PHY after WLAN_EN is low and PERST# is asserted.
++bool gPcieTouched;   // Y700-WF: set right before level 3's linkUp: only then may anything power PCIe0 down
+ PcieSleepState pcieDownNow()
+ {
++  if (gArgs.level < 3 || !gPcieTouched) return {};   // Y700-WF: PCIe0 is powered down only by the stage that brought it up
+   if (!gWin[kWinGcc].va || !gWin[kWinTcsr].va || !gWin[kWinParf].va) return {};
+   return pciePowerDown(gHw);
+ }
+@@ -1403,7 +1432,15 @@
+ 
+ bool smmuStream(uint16_t stream)
+ {
++  if (gArgs.level < 4) return false;   // Y700-WF: no SMMU write below level 4
+   if (!mapSmmu()) return false;
++  // Y700-WF: the bank's choice and its programming under the kernel's apps-SMMU word (kernel/0070), as iovaWindow does: Y700Usb
++  // takes it for SID 0x40's bank, so the two never pick the same free bank. Not held within 2.5 s: the stream is not touched.
++  Sm8750AppsSmmuGuard smmuGuard(0x57494630u);
++  if (!smmuGuard.held) {
++    note("SMMU stream %#x: the apps-SMMU word stayed held by %#x: not touched", stream, sm8750_apps_smmu_owner);
++    return false;
++  }
+   const SmmuPlan p = planSmmuStream(stream, kSmmuBytes, smmuRead);
+   note("SMMU stream %#x: groups %u banks %u pages %u; %s slot %u (smr %08x s2cr %08x sctlr %08x cbar %08x cba2r %08x) -> %s bank %u%s%s",
+        stream, p.groups, p.banks, p.pages, p.reuse ? "existing entry" : "free", p.slot, p.smr, p.s2cr, p.sctlr, p.cbar, p.cba2r,
+@@ -1442,6 +1479,7 @@
+ 
+ bool dmaWindow()
+ {
++  if (gArgs.level < 4) return false;   // Y700-WF: no DMA window (nor its SMMU bank) below level 4
+   if (gArena.va) return true;
+   const uint64_t bytes = uint64_t(gArgs.dmaMib) << 20;
+   IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+@@ -1496,6 +1534,7 @@
+ 
+ bool iovaWindow()
+ {
++  if (gArgs.level < 4) return false;   // Y700-WF: no translating SMMU bank below level 4
+   if (!mapSmmu()) return false;
+   IOBufferMemoryDescriptor *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+       kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous), iova::kTableBytes,
+@@ -1615,6 +1654,7 @@
+ }
+ void barWr(void *, uint32_t off, uint32_t value)
+ {
++  if (gArgs.level < 4) return;   // Y700-WF: BAR0 is never written below level 4
+   if ((off & 3) || off + 4 > gBarBytes) {
+     ++gBadAccess;
+     return;
+@@ -1646,7 +1686,24 @@
+ }
+ uint32_t chipIoRead(void *, uint32_t address) { return chipRead(address); }
+ void chipIoWrite(void *, uint32_t address, uint32_t value) { chipWrite(address, value); }
+-const ChipIo gChipIo = {nullptr, chipIoRead, chipIoWrite};
++// Y700-WF (WF6, docs/wifi-plan.md section 14): a ring pointer's update after its set-up (WifiCe.h chipPointer, WifiDp.h pointer). Once
++// the firmware took Linux's shadow list (level 5), a register of that list is written at its shadow register in BAR0's always-on part
++// (0x8fc + 4 i: no window select), as Linux's hal_srng_access_end does; any other (or before the list was taken) as chipWrite.
++static_assert(kY700ShadowBase == kShadowBase && kY700ShadowCount <= kShadowRegisters, "Linux's shadow list fits reference A's block");
++uint32_t gY700ShadowWrites, gY700ShadowIdle = ~0u;   // updates through a shadow register; the last value of the idle ring's head
++void chipIoPointer(void *, uint32_t address, uint32_t value)
++{
++  const int i = y700ShadowLive ? y700ShadowIndex(address) : -1;
++  if (i < 0) {
++    chipWrite(address, value);
++    return;
++  }
++  ++gY700ShadowWrites;
++  if (address == kDpIdleLinkR2) gY700ShadowIdle = value;
++  dsb();   // Codex WF6 round 1 P1: the window path's select write put a dsb sy before the pointer; the shadow write keeps it
++  barWr(nullptr, y700ShadowAt(i), value);
++}
++const ChipIo gChipIo = {nullptr, chipIoRead, chipIoWrite, chipIoPointer};
+ 
+ // ---- level 4's diagnostics (P16, 2026-11-12: the boot loader never took the image, BHI status ffffffff, error ef0e0003) ----
+ // The MHI register block as the chip has it, eight words a line: the core registers, BHI (the serial number at +0x40 masked: it is
+@@ -1910,6 +1967,12 @@
+ Rddm gRddm;
+ bool gRddmArmed, gCrashReported;
+ constexpr uint32_t kRddmEnterMs = 1000, kRddmWaitMs = 3000, kRddmRearmMs = 1500;
++// Y700-WF (WF5, docs/wifi-plan.md section 13): 12 segments of 512 KiB in place of 9 (Y700WifiRddm.h): reference A's 9 and its table
++// where they were, 3 more at the window's top (the arena then ends below them, so nothing else moves). gY700ArenaBytes: the arena's
++// size as the window was made (a pass's reset rewinds only `used`).
++uint32_t gY700ArenaBytes;
++uint32_t gY700Crashes;
++uint32_t y700MaskNames(char *text);   // Y700-WF (WF5): after level 7's station (gSta), below   // Y700-WF (WF5): crashes reported in this boot (not reset by a pass): the first one's text in full
+ 
+ void rddmSetup(const MhiBoot &b)
+ {
+@@ -1917,7 +1980,10 @@
+     note("level 4: crash dump: not given to the chip (piano-wifi-rddm=0): a firmware that dies cannot say why");
+     return;
+   }
+-  if (!rddmPlan(gRddm, gArena, kRddmBytes)) {
++  if (!gY700ArenaBytes) gY700ArenaBytes = gArena.bytes;   // Y700-WF (WF5)
++  const bool y700Top = y700RddmPlan(gRddm, gArena, gY700ArenaBytes);
++  if (!y700Top) note("level 4: crash dump: the window's top 1536 KiB were not free: reference A's 9 segments only (Y700-WF WF5)");
++  if (!y700Top && !rddmPlan(gRddm, gArena, kRddmBytes)) {
+     note("level 4: crash dump: the DMA window has no room for %u KiB of segments: not given to the chip", kRddmBytes / 1024);
+     return;
+   }
+@@ -1927,6 +1993,10 @@
+        "before the boot with session %#x (receive status %08x)",
+        gRddm.segments, gRddm.segBytes / 1024, (unsigned long long)gRddm.segBus[0], (unsigned long long)gRddm.tableBus,
+        gRddm.tableBytes, gRddm.seq, barRd(nullptr, b.bhie + kBhieRxVecStatus));
++  if (y700Top)   // Y700-WF (WF5)
++    note("level 4: crash dump: segments 10-12 at the window's top from bus %#llx; the arena ends there now (%u of %u bytes; every "
++         "other allocation where it was) (Y700-WF WF5)", (unsigned long long)gRddm.segBus[kY700RddmBaseSegments], gArena.bytes,
++         gY700ArenaBytes);
+ }
+ 
+ // Whether the device has written anything into the first segment's first page yet (the re-arm below only happens to a dump that
+@@ -1987,6 +2057,15 @@
+     } else {
+       const uint32_t serial = barRd(nullptr, b.bhi + kBhiSerialNumber);
+       rddmDecode(gRddm, scratch, [](uint8_t *to, const uint8_t *from, uint32_t n) { memcpy(to, from, n); }, serial, *rep);
++      // Y700-WF (WF5): no secret, address, key or network name in the firmware's own text (its reason and strings here; the file
++      // names and descriptions as printed below, on copies: the text's plans look the files up by their own descriptions)
++      // (the secret check first: a masked name must not hide a secret's label, Codex WF5 round 4)
++      y700DumpScrub(rep->reason, sizeof rep->reason);
++      uint32_t names = y700MaskNames(rep->reason);
++      for (unsigned i = 0; i < rep->strings && i < kRddmMaxStrings; ++i) {
++        y700DumpScrub(rep->string[i].text, sizeof rep->string[i].text);
++        names += y700MaskNames(rep->string[i].text);
++      }
+       note("crash: dump: %u of %u segment(s) hold data, the data ends at +%#llx", rep->segmentsWithData, gRddm.segments,
+            (unsigned long long)rep->dataEnd);
+       if (rep->header) {
+@@ -1994,23 +2073,58 @@
+              rep->sizeFirst ? "the size first" : "the version first", rep->entries, rep->entries == 1 ? "y" : "ies");
+         for (uint32_t i = 0; i < rep->files; ++i) {
+           const RddmFile &f = rep->file[i];
+-          note("crash: file %u: \"%s\" (\"%s\"), %llu bytes at +%#llx%s, device address %#llx", i, f.name, f.description,
++          char name[sizeof f.name], description[sizeof f.description];   // Y700-WF (WF5): printed copies, masked and scrubbed
++          memcpy(name, f.name, sizeof name);
++          memcpy(description, f.description, sizeof description);
++          y700DumpScrub(name, sizeof name);
++          y700DumpScrub(description, sizeof description);
++          names += y700MaskNames(name) + y700MaskNames(description);
++          note("crash: file %u: \"%s\" (\"%s\"), %llu bytes at +%#llx%s, device address %#llx", i, name, description,
+                (unsigned long long)f.size, (unsigned long long)f.offset, f.inDump ? "" : " (not inside the segments)",
+                (unsigned long long)f.base);
+         }
+       } else if (rep->why) {
+         note("crash: dump header not decoded (%s): first words %08x %08x", rep->why, rep->word0, rep->word1);
+       }
++      char sfrName[sizeof rep->file[0].name] = {};   // Y700-WF (WF5): the reason's file name as printed, masked and scrubbed
++      if (rep->reasonFile >= 0) {
++        memcpy(sfrName, rep->file[rep->reasonFile].name, sizeof sfrName);
++        y700DumpScrub(sfrName, sizeof sfrName);
++        names += y700MaskNames(sfrName);
++      }
+       if (rep->reason[0])
+-        note("crash: the firmware's failure reason (file \"%s\"): \"%s\"", rep->file[rep->reasonFile].name, rep->reason);
++        note("crash: the firmware's failure reason (file \"%s\"): \"%s\"", sfrName, rep->reason);
+       else if (rep->reasonFile >= 0)
+-        note("crash: the failure reason file \"%s\" is empty", rep->file[rep->reasonFile].name);
++        note("crash: the failure reason file \"%s\" is empty", sfrName);
+       for (unsigned i = 0; i < rep->strings; ++i)
+         note("crash: error-like text in the first segment at +%#llx: \"%s\"", (unsigned long long)rep->string[i].at,
+              rep->string[i].text);
+       if (!rep->reason[0] && rep->dataEnd)
+-        note("crash: %u error-like string(s) in the first segment, %u shown; nothing else of the dump is printed",
+-             rep->candidates, rep->strings);
++        note("crash: %u error-like string(s) in the first segment, %u shown; nothing else of the first segment is printed (Y700-WF "
++             "WF5: the files' text follows)", rep->candidates, rep->strings);
++      // Y700-WF (WF5, docs/wifi-plan.md section 13): the readable text of the dump's other files (Y700WifiDump.h), the most useful
++      // first; a boot's first crash in full, later ones short. The host's copy only (read, never written).
++      Y700DumpText *text = rep->header ? static_cast<Y700DumpText *>(IOMallocData(sizeof(Y700DumpText))) : nullptr;
++      if (text) {
++        const bool first = gY700Crashes++ == 0;
++        y700DumpText(gRddm, *rep, scratch, [](uint8_t *to, const uint8_t *from, uint32_t n) { memcpy(to, from, n); }, serial,
++                     first ? kY700DumpLines : kY700DumpLaterLines, *text, [&names](char *t) { names += y700MaskNames(t); });
++        const Y700DumpPlanSpec *specs = y700DumpPlanSpecs();
++        for (uint32_t k = 0; k < kY700DumpPlans; ++k) {
++          const Y700DumpPlan &p = text->plan[k];
++          if (p.file < 0) note("crash: text of %s: the dump has no such file (Y700-WF WF5)", specs[k].label);
++          else
++            note("crash: text of %s (file %d): %llu bytes read at +%#llx, %u readable string(s), %u shown, %u repeated, %u withheld "
++                 "(Y700-WF WF5)", specs[k].label, int(p.file), (unsigned long long)p.bytes, (unsigned long long)p.from, p.strings,
++                 p.shown, p.duplicates, p.dropped);
++        }
++        for (uint32_t i = 0; i < text->lines; ++i)
++          note("crash: text %s +%#llx: \"%s\"", specs[text->line[i].plan].label, (unsigned long long)text->line[i].at,
++               text->line[i].text);
++        note("crash: the dump's text: %u line(s), at most %u (the %s crash of this boot), %llu bytes read, %u network name(s) masked "
++             "(Y700-WF WF5)", text->lines, text->budget, first ? "first" : "a later", (unsigned long long)text->read, names);
++        IOFreeData(text, sizeof(Y700DumpText));
++      }
+     }
+     if (scratch) IOFreeData(scratch, kRddmScratchBytes);
+     if (rep) IOFreeData(rep, sizeof(RddmReport));
+@@ -2647,6 +2761,8 @@
+   io.step = wlfwStepNote;
+   io.event = wlfwEventNote;
+   const uint64_t started = nowMs();
++  y700ShadowLive = false;   // Y700-WF (WF6): direct writes until this exchange's WLAN configuration (with the list) is answered
++  gY700ShadowWrites = 0, gY700ShadowIdle = ~0u;   // Codex WF6 round 1 P2: this pass's counts only
+   if (!wlfwStart(gClient, io, gArgs.mode, gArgs.shadow)) {
+     note("level 5: the first request was not sent: %s", wlfwErrorName(gClient.error));
+     stage(-503, "level 5: the QMI exchange did not start");
+@@ -2715,6 +2831,10 @@
+        gRouter.rx_confirms, gRouter.resumes_sent, kQrtrClientPort, kQrtrLocalNode, kQrtrClientPort,
+        gRouter.resume_owed ? "one still owed (the link refused it)" : "none owed");
+   const bool done = gClient.step == kWlfwStepDone;
++  // Y700-WF (WF6): the exchange completed, so the configuration with Linux's 36 shadow registers was accepted
++  y700ShadowLive = done && gArgs.shadow && gClient.shadowCount == kY700ShadowCount;
++  note("level 5: shadow registers: %u sent (%s); ring pointer updates go %s (Y700-WF WF6)", gClient.shadowCount,
++       gArgs.shadow ? "Linux's list, BAR0 0x8fc-0x988" : "y700-wifi-shadow=0", y700ShadowLive ? "through them" : "through the window");
+   note("level 5: %s after %llu ms (step %d: %s%s%s)", done ? "the firmware is ready" : "stopped",
+        (unsigned long long)(nowMs() - started), done ? gClient.step : gClient.failedStep,
+        wlfwStepName(done ? gClient.step : gClient.failedStep), done ? "" : ", ", done ? "" : wlfwErrorName(gClient.error));
+@@ -2862,6 +2982,10 @@
+ 
+ // Level 8's rings out of the window and programmed block by block, each block's line printed at once (and a short wait) before
+ // its first access: a block that takes the system down is the last line in the console and in the kernel log.
++bool y700IdleRegs(uint32_t *out);   // Y700-WF (WF5/WF6): defined with level 8's diagnostics below
++const char *y700IdleSay(const uint32_t v[4], char *buf, size_t n);
++void y700IdleTrack(int level, int step, uint32_t srng, uint32_t cmds, const char *name);   // Y700-WF (WF7)
++void y700IdleTrackReset();
+ void level8Program(const char *where)
+ {
+   const uint32_t before = gArena.used;
+@@ -2885,6 +3009,14 @@
+          "ring's misc %#x",
+          gDp.blocksDone, kDpBlocks, gDp.writes, gDp.programmed ? "" : " (piano-wifi-l8blocks stops before the end: level 8 "
+          "does not run)", gDp.probeGen, gDp.probeIdleMisc);
++    // Y700-WF (WF6): did the idle ring's head reach the WBM (m1e: 0 at the station's up, though 32767 entries were written)?
++    uint32_t idle[4] = {};
++    char said[48];
++    if (gDp.y700IdleDone) (void)y700IdleRegs(idle);   // Y700-WF (WF7): the idle ring's block is the second now
++    y700IdleTrackReset();
++    note("level 8: the WBM idle link ring right after its head: registers (entries) %s, written %s with %#x (%u shadow writes so far) "
++         "(Y700-WF WF6)", y700IdleSay(idle, said, sizeof said), gY700ShadowIdle != ~0u ? "at shadow 0x948" : "through the window",
++         gY700ShadowIdle != ~0u ? gY700ShadowIdle : gDp.idle.ours * gDp.idle.words, gY700ShadowWrites);
+   }
+   gSyncNotes = 0;
+ }
+@@ -3051,6 +3183,7 @@
+       break;
+     }
+     step = linkRun(gLink, nowMs());
++    y700IdleTrack(6, step, gLink.srngSent, gLink.commands + gLink.controlMessages, linkStepName(step));   // Y700-WF (WF7): each step, message, set-up
+     // Level 8's rings programmed at level 6's start (bit 5): released buffers are given back from here on; frames are counted
+     // and dropped (nothing is associated yet).
+     if (gDpPlanned && gDp.programmed) dpPoll(gDp, gChipIo, [](uint32_t, const uint8_t *, uint32_t) {});
+@@ -3722,6 +3855,14 @@
+ // order (docs/drivers/wifi.md §13.3). Polled from the ladder's thread like level 6; the log carries step names, status codes,
+ // counts and lengths, never the network's name, an address or a key.
+ Sta gSta;
++// Y700-WF (WF5): a string of the crash dump without any network's name: the profile's and every name of the scan list (y700MaskName).
++uint32_t y700MaskNames(char *text)
++{
++  uint32_t names = y700MaskName(text, gSta.ssid, gSta.ssidLength);
++  for (uint32_t i = 0; gSta.env.scan && gSta.env.scan->entries && i < gSta.env.scan->count; ++i)
++    names += y700MaskName(text, gSta.env.scan->entries[i].ssidRaw, gSta.env.scan->entries[i].ssidLength);
++  return names;
++}
+ StaDma gStaFrames[kAssocFrameBuffers];
+ StaDma gStaReoq, gStaReoq2;      // the second for the rejoin: the queues of two peers in a row never share memory
+ // Boot 10s (WifiBa.h): the reorder queues' pool, every join's 17 queues and every block-ack agreement's queue fresh memory while
+@@ -3750,21 +3891,62 @@
+ // name, the security and the preferred access point cross; the passphrase stays in the profile (the four-way handshake is
+ // user space's, piece 3).
+ uint32_t gStaProfileGeneration;   // the profile generation the join machine holds (profileToSta)
++// Y700-WF (WF10): with a PHY above legacy wanted (y700-wifi-phy, default 3) and "5 GHz first", a profile whose name the scan list has
++// on 2.4 GHz only (m2i: the list full at 128 networks, the name on channel 11 alone; m1h had it on 5 GHz channel 36 as well) gets the
++// rejoin's one scan of our own before the choice (scanFirst: planScan's first kind, the name's directed probe on the 5 GHz channels
++// that are not passive). A WMI scan as every join's rescan; no register access. y700-wifi-phy=0: none, as m2i, whatever the sysctl
++// machdep.piano_wifi_phy says later (Codex WF10 round 1 P1).
++bool y700Probe5(const Sta &s)
++{
++  if (!gArgs.phy || !s.options.phy || !(s.options.flags & kStaFlagPrefer5) || s.options.scanFirst || !s.env.scan || !s.ssidLength) return false;
++  bool on24 = false;
++  for (uint32_t i = 0; i < s.env.scan->count; ++i) {
++    const ScanEntry &e = s.env.scan->entries[i];
++    if (e.hidden || !e.freq || e.ssidLength != s.ssidLength) continue;
++    bool same = true;
++    for (uint32_t k = 0; k < s.ssidLength && same; ++k) same = e.ssidRaw[k] == s.ssid[k];
++    if (!same) continue;
++    if (e.freq >= 4900) return false;   // on 5 GHz already: chooseAll prefers it
++    on24 = true;
++  }
++  return on24;
++}
+ bool profileToSta(Sta &s, uint32_t &generationSeen, uint64_t now)
+ {
+   if (!gProfileLock) return false;
+   bool handed = false;
+   IOLockLock(gProfileLock);
++  bool menuBssidLeft = false;   // Y700-WF (WF8)
+   if (gProfileSet && gProfileGeneration != generationSeen && gJoinRequest.canStart(now)) {
++    // Y700-WF (WF8, docs/wifi-plan.md section 16): the menu's join names one access point (airportd's pick of the network's scan
++    // records, 2.4 GHz as likely as 5 GHz). With "5 GHz first" (piano-wifi-l7 bit 3) it is not preferred: level 7 chooses as in mode 1
++    // (m1h: 5 GHz channel 36 before 2.4 GHz channel 1 of the same name), the one join this port's data path has completed.
++    menuBssidLeft = gProfileFromMenu && (gProfile.flags & PianoWifiProfileBssid) && (s.options.flags & kStaFlagPrefer5);
+     handed = staSetProfile(s, gProfile.ssid, gProfile.ssid_len, gProfile.security,
+-                           (gProfile.flags & PianoWifiProfileBssid) ? gProfile.bssid : nullptr);
++                           (gProfile.flags & PianoWifiProfileBssid) && !menuBssidLeft ? gProfile.bssid : nullptr);
+     generationSeen = gProfileGeneration;
+     if (handed) {
++      // Y700-WF (WF11): the AKMs airportd's ASSOCIATE allows beyond WPA2-PSK (the profile's reserved byte, the front end's) and, for SAE
++      // and PSK-SHA256, the credential (kernel memory only; WPA2-PSK's handshake stays the 802.1X client's)
++      s.y700.allow = uint8_t(gProfile.reserved & kY700ProfileAkmMask);
++      s.y700.rng = y700Random;
++      s.y700.pwLen = s.y700.allow ? gProfile.psk_len : 0;
++      for (unsigned i = 0; i < sizeof s.y700.pw; ++i) s.y700.pw[i] = s.y700.allow && i < gProfile.psk_len ? gProfile.psk[i] : 0;
+       gStaProfileGeneration = gProfileGeneration;
+       gJoinRequest.consume(now);
+     }
+   }
+   IOLockUnlock(gProfileLock);
++  if (handed && s.y700.allow)   // Y700-WF (WF11)
++    note("level 7: WF11: the profile allows %s%s beside WPA2-PSK (a %s): the AKM is chosen per access point, SAE first",
++         (s.y700.allow & kY700ProfileSae) ? "SAE and " : "", "PSK-SHA256", s.y700.pwLen == 64 ? "64-hex PMK, no SAE" : "passphrase");
++  if (handed && menuBssidLeft)
++    note("level 7: the menu's join named an access point; not preferred: 5 GHz first, the strongest, as mode 1 chooses (Y700-WF WF8)");
++  if (handed && y700Probe5(s)) {   // Y700-WF (WF10)
++    s.options.scanFirst = true;
++    note("level 7: the profile's name is in the scan list on 2.4 GHz only: one scan of our own for it on 5 GHz before the choice "
++         "(PHY wanted %s, Y700-WF WF10)", phyKindName(s.options.phy));
++  }
+   return handed;
+ }
+ 
+@@ -3912,6 +4094,38 @@
+   return true;
+ }
+ 
++// Y700-WF (WF12): ported from reference A v0.10.3 (4763145).
++// The menu's scans for a name (WifiNameScan.h, PianoWifiNamedScanV1): PianoWifi80211's ask (piano_wifi_scan_name), under
++// gProfileLock — its serial, the name, the serial the radio's thread took and the one it answered, with the result. One ask at
++// a time: a newer one replaces an older one (whose caller then answers from the list). gNameScan is the radio thread's.
++struct NameAsk {
++  uint32_t serial = 0, taken = 0, answered = 0, ssidLength = 0;
++  int result = 0;
++  uint8_t ssid[kSsidMax] = {};
++};
++NameAsk gNameAsk;
++uint32_t gNameSerial;
++NameScan gNameScan;
++uint32_t gNameServing;            // the serial gNameScan runs for
++uint64_t gNameScanAt;
++uint32_t gNameProbesBefore;       // the list's probe answers when it began (the log: how many its scans brought)
++
++bool nameScanEventHook(uint32_t id, const uint8_t *payload, uint32_t length)
++{
++  WmiScanEvent ev;
++  return id == uint32_t(kWmiEvtScan) && wmiParseScanEvent(ev, payload, length) && nameScanEvent(gNameScan, ev);
++}
++
++void nameAnswer(uint32_t serial, int result)
++{
++  IOLockLock(gProfileLock);
++  if (gNameAsk.serial == serial) {
++    gNameAsk.answered = serial;
++    gNameAsk.result = result;
++  }
++  IOLockUnlock(gProfileLock);
++}
++
+ // Boot 10r counted the access point's block-ack action frames (category 3); boot 10s answers them (WifiBa.h, piano-wifi-rxba):
+ // an ADDBA request is kept for its TID here, and the ladder's turn (baTurn) sets up the TID's queue for the window and sends our
+ // response; a DELBA of the access point's sets the TID back to a window of one. The completions of our responses are taken here.
+@@ -3935,6 +4149,58 @@
+ };
+ BaState gBa;
+ 
++// Y700-WF (WF12, Y700WifiMfp.h): the access point's protected management frames opened before anybody reads them (staHook, once per
++// event, in the transport's receive buffer): with PMF every ADDBA request comes so (rc1: none was ever answered under SAE). Returns true
++// for a frame nobody may see: one sent again by somebody (its packet number was seen), or an unprotected block-ack action although the
++// association protects them (802.11-2020 12.6.19; mac80211 ieee80211_drop_unencrypted_mgmt).
++struct Y700MfpSeen {
++  uint32_t opened = 0, malformed = 0, replay = 0, bad = 0, clear = 0, blockAck = 0, other = 0, noted = 0;   // since the boot
++};
++Y700MfpSeen gY700Mfp;
++bool y700MfpEvent(uint32_t id, const uint8_t *payload, uint32_t length)
++{
++  Y700StaRsn &r = gSta.y700;
++  if (id != uint32_t(kWmiEvtMgmtRx) || !r.own || !r.pmf || !r.keyed) return false;
++  WmiMgmtRx rx;
++  if (!wmiParseMgmtRx(rx, payload, length) || rx.bytes < kDot11HeaderBytes + 2 || !y700MfpSubtype(rx.frame[0])) return false;
++  for (unsigned i = 0; i < 6; ++i)
++    if (rx.frame[10 + i] != gSta.bssid[i] || rx.frame[4 + i] != gSta.env.ownMac[i]) return false;
++  if (!(rx.frame[1] & kY700FcProtected)) {
++    const bool drop = (rx.frame[0] & 0xfc) == kDot11Action && rx.frame[kDot11HeaderBytes] == kBaCategory;
++    if (drop) ++gY700Mfp.clear;
++    return drop;
++  }
++  if (rx.status & kWmiRxStatusBad) {   // not decrypted, or a failed check: no byte of it is believed
++    ++gY700Mfp.bad;
++    if (gY700Mfp.noted < 16) ++gY700Mfp.noted, note("level 8: WF12: a protected management frame the chip could not open (status %#x): dropped", rx.status);
++    return true;
++  }
++  uint32_t plain = 0;
++  const uint32_t how = y700MfpOpen(const_cast<uint8_t *>(rx.frame), rx.bytes, r.mgmtRxPn, plain);
++  if (how != kY700MfpOpened) {   // without a whole CCMP header (Linux's firmware interface always leaves it), or sent again by somebody
++    how == kY700MfpReplay ? ++gY700Mfp.replay : ++gY700Mfp.malformed;
++    if (gY700Mfp.noted < 16)
++      ++gY700Mfp.noted, note("level 8: WF12: a protected management frame of %u bytes %s: dropped", rx.bytes,
++                             how == kY700MfpReplay ? "with an old packet number" : "without a whole CCMP header and MIC");
++    return true;
++  }
++  uint32_t headerBytes = 0;   // the readers after this one take the frame's length from the event's header (word 4): without the CCMP parts
++  uint8_t *header = const_cast<uint8_t *>(wmiFind(payload, length, kWmiTagMgmtRxHeader, &headerBytes));
++  if (!header || headerBytes < 5 * 4) return true;
++  wmiPut(header, 4, plain);
++  const uint8_t category = rx.frame[kDot11HeaderBytes];
++  const bool action = (rx.frame[0] & 0xfc) == kDot11Action;
++  ++gY700Mfp.opened;
++  action && category == kBaCategory ? ++gY700Mfp.blockAck : ++gY700Mfp.other;
++  if (gY700Mfp.noted < 16) {
++    ++gY700Mfp.noted;
++    if (action) note("level 8: WF12: a protected action frame of the access point's opened: category %u, %u bytes (%u without the CCMP parts)",
++                     category, rx.bytes, plain);
++    else note("level 8: WF12: a protected %s of the access point's", (rx.frame[0] & 0xfc) == 0xc0 ? "deauthentication" : "disassociation");
++  }
++  return false;
++}
++
+ bool baEvent(uint32_t id, const uint8_t *payload, uint32_t length)
+ {
+   if (id == uint32_t(kWmiEvtMgmtTxCompletion)) {
+@@ -3955,6 +4221,7 @@
+   WmiMgmtRx rx;
+   if (!wmiParseMgmtRx(rx, payload, length) || rx.bytes < kDot11HeaderBytes + 2) return false;
+   if ((rx.frame[0] & 0xfc) != kDot11Action || rx.frame[kDot11HeaderBytes] != kBaCategory) return false;
++  if (rx.frame[1] & kY700FcProtected) return false;   // Y700-WF (WF12): not opened (no key yet): that byte is a packet number, not a category
+   const uint8_t action = rx.frame[kDot11HeaderBytes + 1];
+   action == kBaAddbaRequest ? ++gAddbaRequests : ++gBaOther;
+   if (!gSta.choice.found || !gSta.vdevUp || gSta.disconnect) return true;
+@@ -3998,11 +4265,91 @@
+   return true;
+ }
+ 
++// Y700-WF: the start response's word 6 (its radio: pdev or MAC id) plus one, 0 when none came (only logged).
++uint32_t gY700StartRadio;
++// Y700-WF (WF5, docs/wifi-plan.md section 13): what the station's own commands said, read back from the bytes that went out (log
++// only): each parameter of the virtual device (the transmit encapsulation 0x30 and the receive decapsulation 0x5b among them) and
++// the peer's association: its fixed words but the PPET values, the rate arrays, the VHT rate set, the arrays' lengths (no address).
++// Each line stays under the deferred log's 300 bytes.
++void y700LogStaCommand(const uint8_t *msg, uint32_t n)
++{
++  if (!msg || n < kWmiCmdHeaderBytes) return;
++  const uint32_t id = wmiEventId(msg, n);
++  const uint8_t *body = msg + kWmiCmdHeaderBytes;
++  const uint32_t left = n - kWmiCmdHeaderBytes;
++  uint32_t size = 0;
++  if (id == uint32_t(kWmiCmdVdevSetParam)) {
++    const uint8_t *c = wmiFind(body, left, kWmiTagVdevSetParamCmd, &size);
++    if (!c || size < 3 * 4) return;
++    const uint32_t param = wmiGet(c, 1), value = wmiGet(c, 2);
++    const bool format = param == kWmiVdevParamTxEncapType || param == kWmiVdevParamRxDecapType;
++    note("level 7: the virtual device %u's parameter %#x (%s) = %u%s (Y700-WF WF5)", wmiGet(c, 0), param,
++         param == kWmiVdevParamTxEncapType ? "TX_ENCAP_TYPE" : param == kWmiVdevParamRxDecapType ? "RX_DECAP_TYPE"
++         : param == kWmiVdevParamNss ? "NSS" : "another", value,
++         !format ? "" : value == kWmiTxRxEthernet ? " (Ethernet)" : value == kWmiTxRxNativeWifi ? " (native Wi-Fi)" : " (raw or other)");
++    return;
++  }
++  if (id != uint32_t(kWmiCmdPeerAssoc)) return;
++  const uint8_t *c = wmiFind(body, left, kWmiTagPeerAssocCmd, &size);
++  if (!c || size < 37 * 4) {
++    note("level 7: PEER_ASSOC went out with a fixed structure of %u bytes (Y700-WF WF5)", size);
++    return;
++  }
++  const uint32_t flags = wmiGet(c, 5), mode = wmiGet(c, 14);
++  note("level 7: PEER_ASSOC (Y700-WF WF5): %u words; vdev %u, new %u, AID %u; flags %#010x (NEED_PTK_4WAY %s, AUTH %u, QOS %u, "
++       "NEED_GTK_2WAY %u, PMF %u, HT %u, VHT %u, HE %u, 40 %u, 80 %u); capab %#x, listen %u",
++       size / 4, wmiGet(c, 2), wmiGet(c, 3), wmiGet(c, 4), flags, (flags & kWmiPeerFlagNeedPtk4Way) ? "SET" : "not set",
++       (flags & kWmiPeerFlagAuth) ? 1u : 0u, (flags & kWmiPeerFlagQos) ? 1u : 0u, (flags & kWmiPeerFlagNeedGtk2Way) ? 1u : 0u,
++       (flags & kWmiPeerFlagPmf) ? 1u : 0u, (flags & kWmiPeerFlagHt) ? 1u : 0u, (flags & kWmiPeerFlagVht) ? 1u : 0u,
++       (flags & kWmiPeerFlagHe) ? 1u : 0u, (flags & kWmiPeerFlag40) ? 1u : 0u, (flags & kWmiPeerFlag80) ? 1u : 0u, wmiGet(c, 6),
++       wmiGet(c, 7));
++  note("level 7: PEER_ASSOC: nss %u, phymode %u (%s), HT caps %#x, max MPDU %u, MPDU density %u, rate caps %#x, VHT caps %#x, "
++       "legacy rates %u, HT rates %u (Y700-WF WF5)",
++       wmiGet(c, 12), mode, mode == kWmiModeLegacy5 ? "11A" : mode == kWmiModeLegacy24 ? "11G" : mode == kWmiModeLegacy24Cck ? "11B"
++       : "HT/VHT/HE", wmiGet(c, 8), wmiGet(c, 9), wmiGet(c, 10), wmiGet(c, 11), wmiGet(c, 13), wmiGet(c, 17), wmiGet(c, 18));
++  note("level 7: PEER_ASSOC HE: bw/nss override %#x, PPET nss-1 %u, PPET RU mask %#x, cap info %#x ext %#x, ops %#x, PHY %#x %#x %#x, "
++       "MCS sets %u (Y700-WF WF5)", wmiGet(c, 19), wmiGet(c, 20), wmiGet(c, 21), wmiGet(c, 30), wmiGet(c, 36), wmiGet(c, 31),
++       wmiGet(c, 32), wmiGet(c, 33), wmiGet(c, 34), wmiGet(c, 35));
++  // the arrays after the structure, in order: legacy rates (bytes, padded to 4), HT rates (bytes, padded), the VHT rate set, the
++  // HE rate sets, then the multi-link, EHT and partner arrays (empty)
++  char rates[2][64] = {};
++  uint32_t vht[4] = {}, arrays = 0, sizes[8] = {}, bytesSeen = 0;
++  const uint8_t *at = body;
++  uint32_t rest = left;
++  WmiTlvRef tlv;
++  while (wmiNext(at, rest, tlv)) {
++    if (tlv.tag == kWmiTagArrayByte && bytesSeen < 2) {
++      size_t k = 0;
++      for (uint32_t i = 0; i < tlv.length && k + 4 < sizeof rates[0]; ++i)
++        k += size_t(snprintf(rates[bytesSeen] + k, sizeof rates[0] - k, "%s%02x", i ? " " : "", tlv.value[i]));
++      ++bytesSeen;
++    } else if (tlv.tag == kWmiTagVhtRateSet && tlv.length >= 16) {
++      for (unsigned i = 0; i < 4; ++i) vht[i] = wmiGet(tlv.value, i);
++    } else if (tlv.tag == kWmiTagArrayStruct && arrays < 8) {
++      sizes[arrays++] = tlv.length;
++    }
++  }
++  note("level 7: PEER_ASSOC: legacy rate bytes [%s] (firmware form: 500 kb/s units, bit 7 CCK; padded), HT rate bytes [%s] (Y700-WF WF5)",
++       rates[0], rates[1]);
++  note("level 7: PEER_ASSOC: VHT rate set %#x %#x %#x %#x; %u arrays of structures after it: %u %u %u %u %u bytes (Y700-WF WF5)",
++       vht[0], vht[1], vht[2], vht[3], arrays, sizes[0], sizes[1], sizes[2], sizes[3], sizes[4]);
++}
++
+ bool staHook(void *, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
+ {
++  if (id == uint32_t(kWmiEvtVdevStartResp)) {   // Y700-WF: the radio the start response names (WF4; only logged)
++    uint32_t size = 0;
++    const uint8_t *ev = wmiFind(payload, length, kWmiTagVdevStartRespEvent, &size);
++    // WF4: only this device's successful start response (vdev, requestor 0, start, status OK) sets it, 0 when that one is too
++    // short for word 6 (Codex WF4 round 2: no radio of an earlier start); any other response leaves it
++    if (ev && size >= 4 * 4 && wmiGet(ev, 0) == gLink.options.vdevId && wmiGet(ev, 1) == 0 && wmiGet(ev, 2) == 0 && wmiGet(ev, 3) == kWmiVdevStartOk)
++      gY700StartRadio = size >= 7 * 4 ? wmiGet(ev, 6) + 1 : 0;
++  }
+   if (level8Event(id, payload, length)) return true;
++  if (y700MfpEvent(id, payload, length)) return true;   // Y700-WF (WF12): before every reader of management frames
+   if (baEvent(id, payload, length)) return true;
+   if (bgScanEvent(id, payload, length)) return true;
++  if (nameScanEventHook(id, payload, length)) return true;   // Y700-WF (WF12)
+   return staOnEvent(gSta, id, payload, length, now);
+ }
+ 
+@@ -4023,6 +4370,22 @@
+          "MHz, channel %u (%s GHz%s%s), signal %d dBm",
+          a, b, gSta.candCount, c.excludedRadar, c.excludedDomain, gSta.hiddenSeen, c.freq, c.channel, c.band5 ? "5" : "2.4",
+          c.passive ? ", passive" : "", c.radar ? ", radar" : "", int(c.rssi));
++    {   // Y700-WF (WF5): the chosen access point's band, and the kept candidates of the name (WifiSta.h chooseAll keeps at most
++      // kStaCandidatesMax, 6) by band, in the order they are tried (5 GHz not radar, 5 GHz radar, 2.4 GHz, 5 GHz below minRssi5;
++      // the strongest first in each); the first line above counts every access point of the name
++      uint32_t n5 = 0, n24 = 0;
++      int strongest5 = -128, strongest24 = -128;
++      for (uint32_t i = 0; i < gSta.candCount && i < kStaCandidatesMax; ++i) {
++        const StaChoice &k = gSta.cand[i];
++        if (k.band5) ++n5, strongest5 = int(k.rssi) > strongest5 ? int(k.rssi) : strongest5;
++        else ++n24, strongest24 = int(k.rssi) > strongest24 ? int(k.rssi) : strongest24;
++        note("level 7: kept candidate %u of %u by the order tried: %s GHz, %u MHz channel %u, signal %d dBm, class %s, list entry %u "
++             "(Y700-WF WF5)", i + 1, gSta.candCount, k.band5 ? "5" : "2.4", k.freq, k.channel, int(k.rssi), staClassName(k.cls), k.index);
++      }
++      note("level 7: the chosen access point: %s GHz, %u MHz, channel %u; kept candidates by band: 5 GHz %u (strongest %d dBm), 2.4 GHz %u "
++           "(strongest %d dBm); 5 GHz first %s (Y700-WF WF5)", c.band5 ? "5" : "2.4", c.freq, c.channel, n5, n5 ? strongest5 : 0, n24,
++           n24 ? strongest24 : 0, (gSta.options.flags & kStaFlagPrefer5) ? "on" : "off");
++    }
+     if (c.net.offChannel)
+       note("level 7: its frames were heard while the radio was on %u MHz: the channel the network names (%u) is the one joined",
+            c.net.heardFreq, c.channel);
+@@ -4099,7 +4462,44 @@
+          : (b & 0xff) == 2 ? "active, a probe naming the profile's network, 2.4 GHz"
+                            : "passive",
+          b >> 8);
++    return;
++  case kStaRepY700: {   // Y700-WF (WF11): the WPA3 hooks (Y700WifiRsnSta.h)
++    switch (a) {
++    case kY700EvAkm:
++      note("level 7: WF11: the candidate's security: AKM %u (%s), PMF %s, group management cipher %u", b & 0xff,
++           (b & 0xff) == kRsnAkmSae ? "SAE, WPA3-Personal" : (b & 0xff) == kRsnAkmPskSha256 ? "PSK-SHA256, the kernel's handshake"
++                                                                         : "WPA2-PSK, the 802.1X client's handshake",
++           (b & 0x200) ? "required" : (b & 0x100) ? "on" : "off", b >> 16);
++      break;
++    case kY700EvSaePwe: note("level 7: WF11: SAE: the password element %s", b ? "derived (group 19)" : "could NOT be derived"); break;
++    case kY700EvSaeCommit:
++      note("level 7: WF11: SAE: our commit (%s%s) goes out", (b & 1) ? "hash to element, status 126" : "hunting and pecking, status 0",
++           (b >> 8) ? ", with the access point's anti-clogging token" : "");
++      break;
++    case kY700EvSaePeerCommit: note("level 7: WF11: SAE: the access point's commit: %s", b ? y700SaeProblem(int(b)) : "accepted (KCK and PMK derived)"); break;
++    case kY700EvSaeConfirm: note("level 7: WF11: SAE: our confirm (send-confirm %u) goes out", b); break;
++    case kY700EvSaeDone:
++      note(b ? "level 7: WF11: SAE: the access point's confirm verified: the PMK is ready, the association follows"
++             : "level 7: WF11: SAE: the access point's confirm does NOT verify (a wrong password?)");
++      break;
++    case kY700EvSaeStatus:
++      note("level 7: WF11: SAE: the access point's authentication frame %u: status %u (%s)", b >> 16, b & 0xffff,
++           (b & 0xffff) == kY700StatusSaeToken ? "an anti-clogging token is asked for" : (b & 0xffff) == kY700StatusSaeH2e ? "hash to element"
++           : (b & 0xffff) == kY700StatusSaeGroup ? "group 19 refused" : dot11StatusName(uint16_t(b & 0xffff)));
++      break;
++    case kY700EvComeback:   // WF12
++      if (b & 0xffff) note("level 7: WF12: status 30: the access point still holds our last association: the request again in %u ms (it named %u ms)",
++                           b & 0xffff, b >> 16);
++      else note("level 7: WF12: status 30: no time or try left for it (it named %u ms): on to the next access point, if any", b >> 16);
++      break;
++    case kY700EvDeauth:
++      note("level 7: WF12: our deauthentication goes out %s", b ? "protected (the pairwise key, PMF)" : "unprotected (no pairwise key, or no PMF)");
++      break;
++    case kY700EvSaeH2e: note("level 7: WF11: SAE: the access point refused our commit (status %u): once more with hash to element", b); break;
++    default: break;
++    }
+     return;
++  }
+   case kStaRepTeardown:
+     note("level 7: the teardown: %s%s",
+          a == kStaTdDeauth ? "our deauthentication sent" : a == kStaTdDown ? "the station down" : a == kStaTdPeerDelete ? "the peer deleted" : "the device stopped",
+@@ -4223,10 +4623,191 @@
+   uint16_t lastReason = 0;
+   KeyComplete key;
+   bool keyAnswered = false;
++  // Y700-WF (docs/wifi-plan.md section 11): when the transmit side opens (0: not waiting), and whether this association's first
++  // transmit descriptor was logged.
++  uint64_t txOpenAt = 0;
++  bool firstTxTold = false, firstTxPending = false;
++  uint32_t firstTx[7] = {};
++  // Y700-WF (WF5): the first frame's buffer (word 0 and word 1's address bits) and the WBM idle link ring's head and tail registers
++  // (y700IdleRegs: ~0u when not read) at the station's up, right before and right after that frame went to the TCL.
++  uint64_t y700FirstTxBus = 0;
++  uint32_t y700IdleUp[4] = {}, y700IdleBefore[4] = {}, y700IdleAfter[4] = {};
++  uint32_t y700IdleRearm[4] = {};   // Y700-WF (WF7): right after the head was written again at the station's up (y700IdleRearm)
++  bool y700Rearmed = false;
+ };
+ Level8 gL8;
++// Y700-WF: the transmit side opens this long after the station's up (a fact from UniXNU_elden: it answers no message 1 sooner than 350 ms after
++// its transmit side is ready; piano's 10f-c sent its first EAPOL frame 124 ms after the association, ours went 9 ms after it).
++// EAPOL frames wait in the queue meanwhile, as before the station's up.
++constexpr uint64_t kY700TxSettleMs = 350;
+ uint8_t gL8Out[kStaOutBytes + 64];   // a command of level 8's own (a key is 25 words and its bytes)
+ 
++// ---- Y700-WF (WF11, docs/status/wf11.md): the four-way handshake of AKM 6 (PSK-SHA256) and 8 (SAE) is the kernel's ----
++// Y700WifiSae.h's machine takes the association's EAPOL frames instead of the 802.1X client: its messages go into the frame queue as the
++// client's would, its keys and the authorization into the same requests the client's go to (gKeys, gPortAuthorizeWanted), its leave
++// into gPortLeaveWanted. The keys wait until message 4 left the queue (and 20 ms more), so it goes out under no key. The client keeps
++// hearing LINK messages; its requests are refused (EPERM) while the kernel owns the port (its 10 s "no message 1" leave included).
++// WPA2-PSK (AKM 2) stays the client's, unchanged. Logged: message numbers, events, lengths; never a key, a nonce or an address.
++Y700Hs gY700Hs;
++uint32_t gY700KernelPort;   // the generation whose handshake is the kernel's, 0 none (atomic: the client's thread reads it)
++uint32_t gY700PortRefused, gY700Frames;
++uint64_t gY700HsAt;         // when the kernel's handshake began
++struct Y700Pending {
++  bool pairwise = false, group = false, authorize = false, message4 = false;
++  piano_wifi_8021x_key pw = {}, gk = {};
++  uint32_t mark = 0, dropped = 0;   // our message's place in the queue, the queue's drops when it went in
++  uint64_t at = 0;
++};
++Y700Pending gY700Pending;
++constexpr uint32_t kY700KernelSeq = 0xffffff00u;   // the seq of the kernel's own key and authorization requests
++bool y700KernelOwnsPort() { return __atomic_load_n(&gY700KernelPort, __ATOMIC_ACQUIRE) != 0; }
++
++// At the association's start (level8Follow, generation `generation`): the PMK (SAE's; for PSK-SHA256 the profile's 64-hex key or
++// PBKDF2 of its passphrase and the name) and the facts of both sides.
++void y700KernelBegin(uint32_t generation, uint64_t now)
++{
++  y700HsReset(gY700Hs);
++  gY700Pending = Y700Pending{};
++  __atomic_store_n(&gY700KernelPort, 0u, __ATOMIC_RELEASE);
++  Y700StaRsn &r = gSta.y700;
++  if (!r.own) return;
++  uint8_t pmk[32];
++  bool have = false;
++  if (gSta.akm == kRsnAkmSae) {
++    have = r.pmkReady;
++    if (have) y700c::copy(pmk, r.pmk, 32);
++  } else if (r.pwLen == 64) {
++    have = true;
++    for (unsigned i = 0; i < 32 && have; ++i) {
++      const int hi = piano_wifi_profile_hex(r.pw[2 * i]), lo = piano_wifi_profile_hex(r.pw[2 * i + 1]);
++      have = hi >= 0 && lo >= 0;
++      pmk[i] = uint8_t(hi << 4 | lo);
++    }
++  } else if (r.pwLen >= 8 && r.pwLen <= 63) {
++    y700c::pskFromPassphrase(r.pw, r.pwLen, gSta.ssid, gSta.ssidLength, pmk);
++    have = true;
++  }
++  y700c::wipe(r.pmk, sizeof r.pmk);
++  r.pmkReady = false;
++  if (!have) {
++    y700c::wipe(pmk, sizeof pmk);
++    note("level 8: WF11: AKM %u, but no PMK (SAE not done, or no usable credential): the handshake cannot run", gSta.akm);
++    return;
++  }
++  const ScanEntry &net = gSta.choice.net;
++  y700HsBegin(gY700Hs, gSta.akm, pmk, gSta.bssid, gLink.vdevMac, net.rsnElement, net.rsnElementLength, r.ownRsn, r.ownRsnLen,
++              nullptr, 0, r.ownRsnxe, r.ownRsnxeLen);
++  y700c::wipe(pmk, sizeof pmk);
++  gY700HsAt = now;
++  __atomic_store_n(&gY700KernelPort, generation ? generation : 1u, __ATOMIC_RELEASE);
++  note("level 8: WF11: the four-way handshake is the kernel's (AKM %u %s, PMF %s, our RSN element %u bytes%s): the 802.1X client is "
++       "not asked", gSta.akm, gSta.akm == kRsnAkmSae ? "SAE" : "PSK-SHA256", r.pmf ? (r.mfpr ? "required" : "on") : "off", r.ownRsnLen,
++       r.ownRsnxeLen ? ", RSNXE (hash to element)" : "");
++}
++
++void y700KernelEnd()
++{
++  if (gY700Hs.active || y700KernelOwnsPort()) note("level 8: WF11: the kernel's handshake ends with the association");
++  y700HsReset(gY700Hs);
++  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&gY700Pending), sizeof gY700Pending);
++  gY700Pending = Y700Pending{};
++  __atomic_store_n(&gY700KernelPort, 0u, __ATOMIC_RELEASE);
++}
++
++// One EAPOL PDU of the access point while the kernel owns the handshake.
++void y700KernelEapol(const uint8_t *pdu, uint32_t pduLength, uint64_t now)
++{
++  ++gY700Frames;
++  Y700HsOut o = y700HsOnEapol(gY700Hs, pdu, pduLength, y700Random);
++  note("level 8: WF11: EAPOL %u bytes: %s%s", pduLength, y700HsEventName(o.event), o.txLen ? " (our answer queued)" : "");
++  bool queued = true;
++  if (o.txLen) {
++    static uint8_t frame[14 + sizeof o.tx];
++    const uint32_t length = netEapolFrame(frame, sizeof frame, gLink.vdevMac, gSta.bssid, o.tx, o.txLen);
++    IOLockLock(gTxLock);
++    queued = length && netQueuePut(gTxQueue, frame, length, true);
++    const uint32_t mark = gTxQueue.queued, dropped = gTxQueue.dropped;
++    if (queued) wakeTx();
++    IOLockUnlock(gTxLock);
++    gY700Pending.mark = mark;
++    gY700Pending.dropped = dropped;
++    gY700Pending.at = now;
++    gY700Pending.message4 = o.event == kY700HsMsg3;
++  }
++  if (!queued) {   // Codex WF11 P1: no key and no authorization for a message that never went: the access point repeats it
++    note("level 8: WF11: our EAPOL answer could not be queued: its keys wait for the access point's next try");
++    y700HsUnsent(gY700Hs, o.event == kY700HsMsg3);
++    o.pairwise = o.group = o.authorize = false;
++  }
++  auto key = [](piano_wifi_8021x_key &k, uint8_t group, uint8_t index, const uint8_t *bytes, uint8_t len, uint64_t rsc) {
++    k = piano_wifi_8021x_key{};
++    k.generation = __atomic_load_n(&gY700KernelPort, __ATOMIC_ACQUIRE);
++    k.group = group;
++    k.index = index;
++    k.cipher = kRsnCipherCcmp;
++    k.key_len = len;
++    k.rsc = rsc;
++    for (unsigned i = 0; i < len && i < sizeof k.key; ++i) k.key[i] = bytes[i];
++  };
++  if (o.pairwise) gY700Pending.pairwise = true, key(gY700Pending.pw, 0, 0, o.tk, 16, 0);
++  if (o.group && o.gtkLen == 16) gY700Pending.group = true, key(gY700Pending.gk, 1, o.gtkIndex, o.gtk, o.gtkLen, o.rsc);
++  else if (o.group) note("level 8: WF11: a group key of %u bytes (not CCMP-128): not installed", o.gtkLen);
++  if (o.authorize) gY700Pending.authorize = true;
++  y700c::wipe(o.tk, sizeof o.tk);
++  y700c::wipe(o.gtk, sizeof o.gtk);
++  if (o.leave) {
++    IOLockLock(gPortLock);
++    gPortLeaveWanted = true;
++    gPortLeaveSeq = kY700KernelSeq;
++    gPortLeaveReason = o.leave;
++    IOLockUnlock(gPortLock);
++    note("level 8: WF11: the handshake gives up (reason %u): the association is taken down", o.leave);
++  }
++}
++
++// Each turn: the keys once our message went (the pairwise key, the group key, then the authorization), and the 10 s limit.
++void y700KernelTurn(uint64_t now)
++{
++  if (!gY700Hs.active) return;
++  Y700Pending &p = gY700Pending;
++  if (p.pairwise || p.group || p.authorize) {
++    IOLockLock(gTxLock);
++    const bool left = gTxQueue.sent + gTxQueue.dropped >= p.mark, lost = gTxQueue.dropped != p.dropped;
++    IOLockUnlock(gTxLock);
++    if (!left || now < p.at + 20) return;
++    if (lost) {   // Codex WF11 P1: a frame was dropped since ours went in (ours, maybe): no keys; the access point repeats its message
++      y700HsUnsent(gY700Hs, p.message4);
++      netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&p), sizeof p);
++      p = Y700Pending{};
++      note("level 8: WF11: our EAPOL answer may have been dropped: its keys wait for the access point's next try");
++      return;
++    }
++    IOLockLock(gPortLock);
++    bool ok = true;
++    if (p.pairwise && (ok = netKeysOffer(gKeys, p.pw, kY700KernelSeq))) p.pairwise = false;
++    if (ok && p.group && (ok = netKeysOffer(gKeys, p.gk, kY700KernelSeq))) p.group = false;
++    if (ok && p.authorize && !gPortAuthorizeWanted) {
++      p.authorize = false;
++      gPortAuthorizeWanted = true;
++      gPortAuthorizeSeq = kY700KernelSeq;
++    }
++    IOLockUnlock(gPortLock);
++    if (!p.pairwise) netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&p.pw), sizeof p.pw);
++    if (!p.group) netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&p.gk), sizeof p.gk);
++    if (!p.pairwise && !p.group && !p.authorize) note("level 8: WF11: the keys (and the authorization) handed to the firmware's queue");
++    return;
++  }
++  if (gY700Hs.state < 2 && gY700HsAt && now > gY700HsAt + 10000) {
++    gY700HsAt = 0;
++    IOLockLock(gPortLock);
++    gPortLeaveWanted = true;
++    gPortLeaveSeq = kY700KernelSeq;
++    gPortLeaveReason = 15;
++    IOLockUnlock(gPortLock);
++    note("level 8: WF11: no completed four-way handshake within 10 s of the association: leaving (reason 15)");
++  }
++}
++
+ bool stationLinkLive()
+ {
+   return gSta.assocAnswered && gSta.assocStatus == kDot11StatusSuccess && !gSta.disconnect &&
+@@ -4354,6 +4935,43 @@
+   uint32_t mine = next;
+   (void)__atomic_compare_exchange_n(&gCountryAsk, &mine, serial << 16, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+   return ETIMEDOUT;
++}
++
++// Y700-WF (WF12): ported from reference A v0.10.3 (4763145), with our time limits (kY700NameWaitMs, kY700NameScanMs).
++// A SCAN_REQ of the front end's that names a network its list does not name, in the requester's thread: the radio's thread runs
++// the scans for the name (nameScanTurn) and this returns once they ended and the list with their answers is published (0), or
++// EIO when none of them ran, ENXIO when the radio is not up or goes down, ECANCELED when a newer ask, a stop or a join took its
++// place, ETIMEDOUT past kY700NameWaitMs. An ask not taken yet is withdrawn; one taken runs on and its answer is dropped. Reference A
++// waits up to 45 s (a background scan's end first); airportd's own limit for a SCAN_REQ is not known, ASSOCIATE has held its thread
++// 3.8 s without harm (rc1) and 8 s by design, so ours ends inside 7 s: the background scan is cut short for it (nameScanTurn).
++constexpr uint32_t kY700NameScanMs = 3000, kY700NameWaitMs = 7000;
++extern "C" int piano_wifi_scan_name(const uint8_t *ssid, uint32_t length)
++{
++  if (!ssid || !length || length > kSsidMax) return EINVAL;
++  if (!gProfileLock || !piano_wifi_assoc_radio_usable()) return ENXIO;
++  IOLockLock(gProfileLock);
++  uint32_t serial = ++gNameSerial;
++  if (!serial) serial = ++gNameSerial;
++  gNameAsk.serial = serial;
++  gNameAsk.ssidLength = length;
++  for (uint32_t i = 0; i < kSsidMax; ++i) gNameAsk.ssid[i] = i < length ? ssid[i] : 0;
++  IOLockUnlock(gProfileLock);
++  const uint64_t until = nowMs() + kY700NameWaitMs;   // both scans (kY700NameScanMs each) and the background scan's stop fit
++  for (;;) {
++    IOSleep(20);   // the period of level 7's idle loop, which takes the ask; piano_wifi_set_country waits by the same step
++    const bool usable = piano_wifi_assoc_radio_usable() != 0, late = nowMs() >= until;
++    IOLockLock(gProfileLock);
++    const bool mine = gNameAsk.serial == serial, answered = mine && gNameAsk.answered == serial;
++    const int result = answered ? gNameAsk.result : !mine ? ECANCELED : !usable ? ENXIO : ETIMEDOUT;
++    const bool over = answered || !mine || !usable || late;
++    if (over && mine) {   // the name does not stay
++      gNameAsk.serial = 0;
++      gNameAsk.ssidLength = 0;
++      for (uint32_t i = 0; i < kSsidMax; ++i) gNameAsk.ssid[i] = 0;
++    }
++    IOLockUnlock(gProfileLock);
++    if (over) return result;
++  }
+ }
+ 
+ // Boot 10q: the station's power save (wanted: the boot argument, then the sysctl; applied: what the firmware was told for the
+@@ -4451,6 +5069,8 @@
+   const bool stale = r.kind != kNetReqLinkQuery && r.generation != link.generation;
+   int status = 0;
+   bool answerNow = true;
++  // Y700-WF (WF11): while the kernel owns the handshake (AKM 6/8) the client's EAPOL, keys, authorization and leave are refused
++  if (y700KernelOwnsPort() && r.kind != kNetReqLinkQuery && r.kind != kNetReqNone) r.kind = kNetReqNone, r.error = EPERM, ++gY700PortRefused;
+   switch (r.kind) {
+   case kNetReqEapol: {
+     if (!live) status = ENOTCONN;
+@@ -4657,7 +5277,7 @@
+ // The LINK message of the moment.
+ void portSendProfile(uint32_t generation)
+ {
+-  if (!gProfileLock) return;
++  if (!gProfileLock || y700KernelOwnsPort()) return;   // Y700-WF (WF11): the kernel's handshake: the credential stays in the kernel
+   piano_wifi_8021x_profile p;
+   bzero(&p, sizeof p);
+   IOLockLock(gProfileLock);
+@@ -4876,6 +5496,24 @@
+ 
+ // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
+ // bytes, and the release, exception and refill counts of the old two-line form never came out).
++// Y700-WF (WF12): DHCP, ARP and the frames to us on this association (counts; Y700WifiDhcpSeen.h), for the status lines below.
++Y700DhcpSeen gY700Dhcp;
++uint32_t y700SinceAssoc() { return gL8.associatedAt ? uint32_t(nowMs() - gL8.associatedAt) : 0; }
++void y700Wf12Status(const char *why)
++{
++  const DpStats &st = gDp.st;
++  const Y700DhcpSeen &d = gY700Dhcp;
++  note("level 8 %s: WF12: since this association: %u frame(s) to our address; DHCP sent %u discover %u request, got %u offer %u ack "
++       "%u nak (first sent at %u ms, first ack at %u ms); ARP asked %u, answered %u",
++       why, d.uniIn, d.out[1], d.out[3], d.in[2], d.in[5], d.in[6], d.firstOutMs, d.ackMs, d.arpOut, d.arpIn);
++  note("level 8 %s: WF12: %u frame(s) out of A-MSDUs delivered (%u bytes)", why, st.y700Amsdu, st.y700AmsduBytes);
++  const Y700MfpSeen &m = gY700Mfp;
++  if (gSta.y700.own)
++    note("level 8 %s: WF12: protected management frames: opened %u, malformed %u, old %u, bad %u (block ack %u, other %u); "
++         "unprotected block ack dropped %u; ours sent %u",
++         why, m.opened, m.malformed, m.replay, m.bad, m.blockAck, m.other, m.clear, unsigned(gSta.y700.mgmtTxPn));
++}
++
+ void level8Status(uint64_t now, const char *why)
+ {
+   const DpStats &st = gDp.st;
+@@ -4896,6 +5534,7 @@
+   note("level 8 %s: not delivered: not done %u, errors %u (last %#x), null data %u, multi-buffer %u, not Ethernet %u, "
+        "bad cookie %u, link descriptors %u",
+        why, st.rxNotDone, st.rxErrors, st.lastErrors, st.rxNullData, st.rxMulti, st.rxNotEthernet, st.rxBadCookie, st.rxLinkDesc);
++  y700Wf12Status(why);   // Y700-WF (WF12)
+   note("level 8 %s: posted again %u (%u no room); released %u (%u delivered: no queue; %u posted again, %u not ours); "
+        "exceptions %u (push %u, error %u); refill tail %u",
+        why, st.rxRecycled, st.rxRecycleFull, st.relEntries, st.relDelivered, st.relRecycled, st.relOther, st.excEntries,
+@@ -4919,6 +5558,128 @@
+   level8Rates(now, why);
+ }
+ 
++// Y700-WF (WF5): the WBM idle link ring's head and tail registers (HP at R2, TP at R2 + 4, in words; the WBM writes its tail to no
++// host memory: WifiDp.h programs the idle ring without a tail address, Codex WF5 round 1 P0). Read only while the chip's window
++// register already selects the data path's units, as the TCL head write leaves it (TCL and WBM share window 0x14): no window select
++// of its own, so no write at all. out[2] is the window register as read; out[0..1] ~0u when it selected another
++// window; out[3] 1 once sampled. Two reads, not one snapshot. Only the ladder's thread touches the chip (the polled host), so nothing moves the window
++// between the check and the reads.
++static_assert((kDpIdleLinkR2 >> kChipWindowShift) == (kDpTcl1R2 >> kChipWindowShift), "the idle ring's registers share the TCL's window");
++// Y700-WF (WF6): with the shadow registers the TCL head no longer selects the window, so the sample selects it itself (chipRead: the
++// window register = 0x40000014, the value every TCL/WBM write of m1e wrote) and reads the two registers; out[2] the window as found.
++bool y700IdleRegs(uint32_t out[4])
++{
++  out[3] = 1;
++  out[2] = barRd(nullptr, kChipWindowReg);
++  out[0] = chipRead(kDpIdleLinkR2);
++  out[1] = chipRead(kDpIdleLinkR2 + 4);
++  return true;
++}
++// "H/T (in entries, or why not)" of one sample, for the log
++const char *y700IdleSay(const uint32_t v[4], char *buf, size_t n)
++{
++  const uint32_t words = gDp.idle.words ? gDp.idle.words : 1u, size = gDp.idle.entries * words;
++  if (!v[3]) snprintf(buf, n, "not taken");
++  else if (v[0] == ~0u && v[1] == ~0u) snprintf(buf, n, "ffffffff/ffffffff (failed? window %08x)", v[2]);   // Y700-WF (WF6)
++  else if (v[0] >= size || v[1] >= size || v[0] % words || v[1] % words) snprintf(buf, n, "%08x/%08x (out of the ring)", v[0], v[1]);
++  else snprintf(buf, n, "%u/%u", v[0] / words, v[1] / words);
++  return buf;
++}
++// Y700-WF (WF7, docs/wifi-plan.md section 15): the idle link ring's configuration registers (R0: the base's low word, its high byte
++// with the size, misc) through chipRead (window 0x14, as y700IdleRegs), and whether they are what its block wrote (misc: the enable
++// bit only, the rest may carry the unit's state).
++bool y700IdleCfgOurs(uint32_t cfg[3])
++{
++  cfg[0] = chipRead(kDpIdleLinkR0);
++  cfg[1] = chipRead(kDpIdleLinkR0 + kRingBaseMsb);
++  cfg[2] = chipRead(kDpIdleLinkR0 + kRingMisc);
++  const uint32_t sizeWords = gDp.idle.entries * gDp.idle.words;
++  const uint32_t msb = uint32_t((gDp.idle.bus >> kRingAddrHiShift) & kRingBaseMsbAddrHi) |
++                       (sizeWords & kRingBaseMsbSizeMask) << kRingBaseMsbSizeShift;
++  return cfg[0] == uint32_t(gDp.idle.bus & kRingAddrLowMask) && cfg[1] == msb && cfg[2] != ~0u && (cfg[2] & kRingMiscEnable) != 0;   // Codex WF7 round 1 P0
++}
++// Y700-WF (WF7): the idle link ring's head and tail and its configuration at each step of levels 6 and 7, after each WMI/HTT command
++// (Codex WF7 round 1 P1: one linkRun can pass two steps) and after each of the data interface's ring set-ups, once per change (m1e and
++// m1f read 32767/0 right after the head and 0/232 at the station's up: when it goes back is the question). At most kY700IdleTrackLines
++// a pass (level8Program starts the count); nothing once the chip died.
++struct Y700IdleTrackState {
++  int level = 0, step = -1;
++  uint32_t srng = ~0u, cmds = ~0u, lines = 0, lost = 0;
++  uint32_t waitLines = 0;   // Y700-WF (WF8): the lines taken while level 7 waits for the menu's join (y700IdleTrackWait)
++};
++Y700IdleTrackState gY700IdleTrack;
++constexpr uint32_t kY700IdleTrackLines = 96;
++void y700IdleTrackReset() { gY700IdleTrack = Y700IdleTrackState{}; }
++void y700IdleTrack(int level, int step, uint32_t srng, uint32_t cmds, const char *name)
++{
++  Y700IdleTrackState &t = gY700IdleTrack;
++  if (!gDpPlanned || !gDp.y700IdleDone || gChipDead) return;
++  if (t.level == level && t.step == step && t.srng == srng && t.cmds == cmds) return;
++  t.level = level;
++  t.step = step;
++  t.srng = srng;
++  t.cmds = cmds;
++  if (t.lines >= kY700IdleTrackLines) return;
++  ++t.lines;
++  uint32_t v[4] = {}, cfg[3] = {};
++  char said[48];
++  (void)y700IdleRegs(v);
++  const bool ours = y700IdleCfgOurs(cfg);
++  const uint32_t words = gDp.idle.words ? gDp.idle.words : 1u, size = gDp.idle.entries * words;
++  const bool lost = v[0] != gDp.idle.ours * gDp.idle.words;
++  // Codex WF7 round 2 P2: only a read that is a position in the ring names the first loss
++  if (lost && !t.lost && v[0] < size && v[1] < size && !(v[0] % words) && !(v[1] % words)) t.lost = uint32_t(level * 1000 + step);
++  note("level 8: the WBM idle link ring at level %d step %d (%s), %u command(s), %u ring set-up(s) sent: head/tail (entries) %s%s; "
++       "base %08x %08x misc %#x (%s) (Y700-WF WF7)", level, step, name ? name : "?", cmds, srng, y700IdleSay(v, said, sizeof said),
++       lost ? " (the head is NOT ours)" : "", cfg[0], cfg[1], cfg[2], ours ? "as programmed" : "NOT as programmed");
++}
++// Y700-WF (WF8, docs/wifi-plan.md section 16): in the menu's mode level 7 waits minutes for airportd's join (SET20) with background scans
++// going out; the idle ring is sampled there too (each change of the command count), as level 7's own steps are, under step 700. At most
++// kY700IdleWaitLines of the pass's kY700IdleTrackLines, so that the join keeps the rest (m1h: 42 lines from the network to the station's up).
++constexpr uint32_t kY700IdleWaitLines = 16;
++void y700IdleTrackWait()
++{
++  Y700IdleTrackState &t = gY700IdleTrack;
++  if (t.waitLines >= kY700IdleWaitLines) return;
++  const uint32_t before = t.lines;
++  y700IdleTrack(7, kStaIdle, gLink.srngSent, gLink.commands + gLink.controlMessages, "waiting for the menu's join (SET20)");
++  if (t.lines != before) ++t.waitLines;
++}
++// Y700-WF (WF7): at the station's up, a head the WBM lost (m1e, m1f: 0 there while ours was 32767) is written again, once per
++// association and only while the ring's configuration is still ours: the same register and value as its block's (with the shadow
++// registers Linux's SHADOW[19], 0x948 = 0xfffe), then read back.
++void y700IdleRearm()
++{
++  gL8.y700Rearmed = false;
++  const uint32_t want = gDp.idle.ours * gDp.idle.words;
++  const uint32_t *up = gL8.y700IdleUp;
++  char said[48], now[48];
++  const uint32_t size = gDp.idle.entries * gDp.idle.words, words = gDp.idle.words ? gDp.idle.words : 1u;
++  // Codex WF7 round 1 P0: a failed or impossible read (all ones, beyond the ring, not on an entry) is never a reason to write
++  if (!gDp.y700IdleDone || !up[3] || up[0] >= size || up[1] >= size || up[0] % words || up[1] % words) {
++    note("level 8: the WBM idle link ring's head at the station's up: not read (or not a position in the ring), not written again (Y700-WF WF7)");
++    return;
++  }
++  if (up[0] == want) {
++    note("level 8: the WBM idle link ring's head at the station's up: %s, ours: not written again (Y700-WF WF7)",
++         y700IdleSay(up, said, sizeof said));
++    return;
++  }
++  uint32_t cfg[3] = {};
++  if (!y700IdleCfgOurs(cfg)) {
++    note("level 8: the WBM idle link ring's head at the station's up: %s, NOT ours, and NOT written again: its configuration is not "
++         "ours (base %08x %08x misc %#x) (Y700-WF WF7)", y700IdleSay(up, said, sizeof said), cfg[0], cfg[1], cfg[2]);
++    return;
++  }
++  dpdetail::pointer(gDp, gChipIo, gDp.idle.r2, want);
++  (void)y700IdleRegs(gL8.y700IdleRearm);
++  gL8.y700Rearmed = true;
++  note("level 8: the WBM idle link ring's head at the station's up: %s, NOT ours: written again with %#x %s; read back %s (first "
++       "lost at level/step %u) (Y700-WF WF7)", y700IdleSay(up, said, sizeof said), want,
++       gY700ShadowIdle != ~0u ? "at shadow 0x948" : "through the window", y700IdleSay(gL8.y700IdleRearm, now, sizeof now),
++       gY700IdleTrack.lost);
++}
++
+ // Where every ring's two sides stand (after boot 10e, whose firmware died 236 ms after the association with nothing in our
+ // rings): the hardware's pointer (in host memory) against ours, in entries, for the data path's rings and the data interface's.
+ void level8Pointers(uint64_t now, const char *why)
+@@ -4961,6 +5722,18 @@
+        (gArgs.l8 & kL8EapolToEn0) ? 1u : 0u, kDpTclEntries, kDpTxCompEntries, kDpReoEntries, kDpReoExcEntries, kDpRelEntries,
+        kDpIdleEntries, gDp.linkDescs, kDpTxBuffers, gDp.writes, dpCookieConversionOn(gDp) ? "ON (something set it up)" : "off",
+        gDp.reoCookieCfg, gDp.wbmCookieConvert);
++  gY700StartRadio = 0;   // Y700-WF: this pass's start response names it again
++  note("level 8: cookie conversion %s (REO %#x, WBM %#x); the transmit bank %#x, transmit cookies from %u, the transmit side "
++       "opens %llu ms after the station's up (Y700-WF)", dpCookieConversionOn(gDp) ? "ON" : "off", gDp.reoCookieCfg,
++       gDp.wbmCookieConvert, kDpBankStationY700, kDpTxCookieBase, (unsigned long long)kY700TxSettleMs);
++  // Y700-WF (WF4, docs/wifi-plan.md section 12)
++  note("level 8: the TCL metadata's radio and the descriptor's PMAC: pdev 0 and PMAC 0 (Linux's, m1b's) (Y700-WF WF5)");
++  // Y700-WF (WF7, docs/wifi-plan.md section 15)
++  note("level 8: WF7: the WBM idle link ring programmed right after block 0's reads (Linux's order), its %u link descriptors' "
++       "cookies %#x..%#x, never 0; the initialisation sent flags2 %#x (Linux's, receive peer metadata v2); a head lost by the "
++       "station's up is written again (Y700-WF WF7)", gDp.linkDescs, dpdetail::y700LinkCookie(0),
++       gDp.linkDescs ? dpdetail::y700LinkCookie(gDp.linkDescs - 1) : 0u,
++       kWmiCfgFlags2);
+   if (!(gArgs.l8 & kL8RxSelection)) gL8.selectionSent = true;
+ }
+ 
+@@ -4991,6 +5764,7 @@
+ void level8Deliver(uint32_t kind, const uint8_t *frame, uint32_t length, uint64_t now)
+ {
+   stackMark();
++  y700DhcpNote(gY700Dhcp, false, frame, length, gSta.env.ownMac, y700SinceAssoc());   // Y700-WF (WF12)
+   if (!gL8.firstRxAt) {
+     gL8.firstRxAt = now;
+     note("level 8: the first frame of the data path: %u bytes, %s, %llu ms after the association", length,
+@@ -5018,7 +5792,9 @@
+            client ? "handed to the 802.1X port" : "no 802.1X client is connected: counted only");
+       deferPhase();
+     }
+-    if (client && pduLength <= PIANO_WIFI_8021X_EAPOL_MAX) {
++    if (gY700Hs.active) {   // Y700-WF (WF11): AKM 6/8: the kernel's handshake takes it, the client is not asked
++      if (fromAp) y700KernelEapol(pdu, pduLength, now);   // Codex WF11 P1: only the associated access point's
++    } else if (client && pduLength <= PIANO_WIFI_8021X_EAPOL_MAX) {
+       static uint8_t m[kNetHdrBytes + sizeof(piano_wifi_8021x_eapol) + PIANO_WIFI_8021X_EAPOL_MAX];
+       IOLockLock(gNetLock);
+       const uint32_t generation = gNetLink.generation;
+@@ -5066,6 +5842,7 @@
+   if (live && !gL8.live) {
+     gL8.live = true;
+     gL8.associatedAt = now;
++    gY700Dhcp = Y700DhcpSeen{};   // Y700-WF (WF12)
+     IOLockLock(gNetLock);
+     ++gNetLink.generation;
+     for (unsigned i = 0; i < 6; ++i) {
+@@ -5083,6 +5860,7 @@
+          gSta.rsn ? "the port is closed until the 802.1X client authorizes it (the four-way handshake)"
+                   : "an open network: the port opens once the station is up");
+     gL8.lastState = PIANO_WIFI_8021X_STATE_ASSOCIATED;
++    y700KernelBegin(generation, now);   // Y700-WF (WF11): AKM 6/8: the kernel's handshake (before the client hears of the association)
+     portSendLink(PIANO_WIFI_8021X_STATE_ASSOCIATED);
+     level8Pointers(now, "at the association");
+     gL8.nextPointers = now + 50;
+@@ -5091,13 +5869,40 @@
+   if (up && !gL8.txUp) {
+     gL8.txUp = true;
+     const HttPeerMap *peer = httPeerMapOf(gHtt, gLink.options.vdevId, gSta.bssid);
++    // Y700-WF (WF5, docs/wifi-plan.md section 13): the TCL metadata's radio and the descriptor's PMAC are Linux's and m1b's, pdev 0
++    // and PMAC 0 (kDpPdevSingle: ath12k on WCN7850 uses pdev 0 / lmac 0, and the same tablet, board and access point transmit with
++    // it under Linux); the radio the start response names (WF4) changed nothing and is only logged.
+     if (gArgs.l8 & kL8Tx) dpTxSetupPeer(gDp, gChipIo, gLink.options.vdevId, kDpPdevSingle, peer);
+-    note("level 8: the station is up %llu ms after the association: the transmit side %s (bank %#x, search index %s)",
+-         (unsigned long long)(now - gL8.associatedAt), gDp.txReady ? "ready" : "off (piano-wifi-l8 bit 4)", kDpBankStation,
+-         peer && peer->hasSearch ? "from the peer map" : "0: the peer map carried none");
++    // Y700-WF: the bank is written now; nothing is sent before the settle (EAPOL frames wait in the queue).
++    const bool settling = gDp.txReady;
++    gDp.txReady = false;
++    gL8.txOpenAt = settling ? now + kY700TxSettleMs : 0;
++    (void)y700IdleRegs(gL8.y700IdleUp);   // Y700-WF (WF5): right after the bank write (WF6: it selects the window itself)
++    y700IdleRearm();   // Y700-WF (WF7): a lost head written again before the settle's 350 ms
++    gL8.firstTxTold = gL8.firstTxPending = false;
++    note("level 8: the station is up %llu ms after the association: the transmit side %s (bank %#x, metadata %#x, PMAC 0, search "
++         "index %s, peer %u hardware peer %u; the start response's radio %s%u)",
++         (unsigned long long)(now - gL8.associatedAt), settling ? "opens after the settle" : "off (piano-wifi-l8 bit 4)",
++         kDpBankStationY700, gDp.tclMetadata, peer && peer->hasSearch ? "from the peer map" : "0: the peer map carried none",
++         peer ? peer->peerId : 0u, peer ? peer->hwPeerId : 0u, gY700StartRadio ? "" : "not given ", gY700StartRadio ? gY700StartRadio - 1 : 0u);
++    if (peer)   // Y700-WF (WF5): the peer map as it came (WifiHtt.h y700Raw); the access point's address masked (word 1, word 2's 15:0)
++      note("level 8: the peer map used: type %#x, %u words: %08x -------- %04x---- %08x %08x %08x %08x %08x (vdev %u, peer %u, hardware "
++           "peer %u, AST hash %#x, search index %s) (Y700-WF WF5)", peer->type, peer->y700RawWords, peer->y700Raw[0],
++           peer->y700Raw[2] >> 16, peer->y700Raw[3], peer->y700Raw[4], peer->y700Raw[5], peer->y700Raw[6], peer->y700Raw[7],
++           peer->vdevId, peer->peerId, peer->hwPeerId, peer->astHash, peer->hasSearch ? "given" : "not given");
+     deferPhase();
+   }
+-  if (up && gSta.authorized && (!request.nativeOwner || result == 1) && !gL8.linkUpTold) {
++  if (up && gL8.txUp && gL8.txOpenAt && now >= gL8.txOpenAt) {   // Y700-WF: the settle is over
++    gL8.txOpenAt = 0;
++    gDp.txReady = gDp.programmed;
++    IOLockLock(gTxLock);
++    const uint32_t waiting = netQueueCount(gTxQueue);
++    IOLockUnlock(gTxLock);
++    note("level 8: the transmit side is open %llu ms after the association (%u frame(s) waiting)",
++         (unsigned long long)(now - gL8.associatedAt), waiting);
++    deferPhase();
++  }
++  if (up && gSta.authorized && !gL8.txOpenAt && (!request.nativeOwner || result == 1) && !gL8.linkUpTold) {   // Y700-WF: after the settle
+     if (gBgScan == kBgScanNone && (gPass.fast || gArgs.bgScanS)) gBgScan = kBgScanArmed;
+     gL8.linkUpTold = true;
+     gL8.authorizedAt = now;
+@@ -5149,6 +5954,7 @@
+     gPortAuthorizeWanted = gPortLeaveWanted = false;
+     IOLockUnlock(gPortLock);
+     gL8.lastState = PIANO_WIFI_8021X_STATE_IDLE;
++    y700KernelEnd();   // Y700-WF (WF11)
+     portSendLink(PIANO_WIFI_8021X_STATE_IDLE);
+     level8Status(now, "at the association's end");
+   }
+@@ -5190,6 +5996,7 @@
+     const uint32_t seq = netKeysDone(gKeys, ok);
+     IOLockUnlock(gPortLock);
+     if (!answered) ++gL8.keyTimeouts;
++    if (ok && !group) gSta.y700.keyed = true, gSta.y700.mgmtTxPn = gSta.y700.mgmtRxPn = 0;   // Y700-WF (WF12): a new pairwise key
+     note("level 8: the %s key: %s", group ? "group" : "pairwise",
+          ok ? "installed" : answered ? "refused by the firmware" : "not answered within 2 s");
+     portResult(seq, PIANO_WIFI_8021X_KEY, ok ? 0 : answered ? EIO : ETIMEDOUT, answered ? gL8.key.status : 0, generation);
+@@ -5291,8 +6098,18 @@
+       else if (!gDp.txReady || (!f->eapol && !gSta.authorized)) netQueuePop(gTxQueue, false);
+       else {
+         const uint32_t noBuffer = gDp.st.txNoBuffer, ringFull = gDp.st.txRingFull;
+-        if (dpSend(gDp, gChipIo, f->bytes, f->length)) netQueuePop(gTxQueue, true);
+-        else {
++        if (!gL8.firstTxTold) (void)y700IdleRegs(gL8.y700IdleBefore);   // Y700-WF (WF5)
++        if (dpSend(gDp, gChipIo, f->bytes, f->length)) {
++          y700DhcpNote(gY700Dhcp, true, f->bytes, f->length, gSta.env.ownMac, y700SinceAssoc());   // Y700-WF (WF12)
++          if (!gL8.firstTxTold) {   // Y700-WF: this association's first descriptor, words 1-7, logged after the slice
++            const uint8_t *e = gDp.tcl.va + ((gDp.tcl.ours + gDp.tcl.entries - 1) % gDp.tcl.entries) * gDp.tcl.words * 4;
++            for (unsigned i = 0; i < 7; ++i) gL8.firstTx[i] = dpdetail::get32(e + 4 + 4 * i);
++            gL8.y700FirstTxBus = uint64_t(dpdetail::get32(e)) | uint64_t(gL8.firstTx[0] & 0xffu) << 32;   // Y700-WF (WF5)
++            (void)y700IdleRegs(gL8.y700IdleAfter);
++            gL8.firstTxTold = gL8.firstTxPending = true;
++          }
++          netQueuePop(gTxQueue, true);
++        } else {
+           gNoBuffer += gDp.st.txNoBuffer - noBuffer;
+           gRingFull += gDp.st.txRingFull - ringFull;
+           step = TxStep::blocked;
+@@ -5308,6 +6125,25 @@
+   if (resume) ++gTxResumes;
+   IOLockUnlock(gTxLock);
+   if (resume) netQueueAction(PIANO_WIFI_TX_RESUME);
++  if (gL8.firstTxPending) {   // Y700-WF
++    gL8.firstTxPending = false;
++    note("level 8: the first transmit descriptor: words 1-7 %08x %08x %08x %08x %08x %08x %08x (cookie %u, bank %u, metadata %#x)",
++         gL8.firstTx[0], gL8.firstTx[1], gL8.firstTx[2], gL8.firstTx[3], gL8.firstTx[4], gL8.firstTx[5], gL8.firstTx[6],
++         gL8.firstTx[0] >> 12, (gL8.firstTx[1] >> kDpTclBankShift) & 0x3fu, gL8.firstTx[2] >> kDpTclCmdNumShift);
++    // Y700-WF (WF5): the buffer's address as the chip reads it and its alignment (ath12k 38055789d151: WCN7850 needs a 128-byte
++    // aligned transmit IOVA; ours are 2048-byte slots of the window), no cache maintenance (the window is mapped write-combined,
++    // not cacheable; dpSend orders the buffer and the descriptor before the head with dmb oshst), and the WBM idle link ring
++    note("level 8: the first frame's buffer at IOVA %#llx (paddr & 0x7f = %u: %s128-byte aligned; & 0x7ff = %u); no cache clean: "
++         "the window is mapped write-combined, not cacheable, and a dmb oshst comes before the TCL head (Y700-WF WF5)",
++         (unsigned long long)gL8.y700FirstTxBus, unsigned(gL8.y700FirstTxBus & 0x7fu), (gL8.y700FirstTxBus & 0x7fu) ? "NOT " : "",
++         unsigned(gL8.y700FirstTxBus & 0x7ffu));
++    char up[48], before[48], after[48];
++    note("level 8: the WBM idle link ring's head/tail registers (entries): at the station's up %s, before the first frame %s, after "
++         "it %s; our head %u of %u entries; %u pointer updates through shadow registers (Y700-WF WF5, WF6)",
++         y700IdleSay(gL8.y700IdleUp, up, sizeof up), y700IdleSay(gL8.y700IdleBefore, before, sizeof before),
++         y700IdleSay(gL8.y700IdleAfter, after, sizeof after), gDp.idle.ours, gDp.idle.entries, gY700ShadowWrites);
++    deferPhase();
++  }
+   return slice == TxSlice::blocked;
+ }
+ 
+@@ -5338,6 +6174,7 @@
+   level8Follow(now);   // the association's answer of this turn first: message 1 may be in the same turn's frames
+   dpPoll(gDp, gChipIo, [&](uint32_t kind, const uint8_t *frame, uint32_t length) { level8Deliver(kind, frame, length, now); });
+   level8Follow(now);
++  y700KernelTurn(now);   // Y700-WF (WF11): the kernel's keys once its message left, before the requests are served
+   level8Requests(now);
+   const bool blocked = level8Transmit();
+   if (gL8.live && gL8.nextPointers && now >= gL8.nextPointers) {
+@@ -5367,6 +6204,7 @@
+     gL8.lastState = PIANO_WIFI_8021X_STATE_IDLE;
+     portSendLink(PIANO_WIFI_8021X_STATE_IDLE);
+   }
++  y700KernelEnd();   // Y700-WF (WF11)
+   IOLockLock(gTxLock);
+   netQueueClear(gTxQueue);
+   IOLockUnlock(gTxLock);
+@@ -5489,7 +6327,9 @@
+   // (review of ee9980a, #3) with the menu binding on (piano-wifi-apple80211), a scan again every piano-wifi-bgscan s while
+   // associated, so that the menu's snapshot follows the networks around; without it only the fast pass's one
+   if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) gBgScan = kBgScanArmed;
+-  if (gBgScan == kBgScanArmed && !stopping && (idle || (gSta.step == kStaAssociated && now >= openedAt + 10000))) {
++  // (Y700-WF (WF12), reference A 4763145: one scan at a time: the menu's scan for a name first)
++  if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) &&
++      (idle || (gSta.step == kStaAssociated && now >= openedAt + 10000))) {
+     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
+     request = gLink.request;         // level 6's channels (the regulatory list's), its dwell times
+     gBgScanIdNow = kBgScanId + (gBgScanCount & 1u);   // the two ids in turn: a late event of the last one ends nothing
+@@ -5554,7 +6394,85 @@
+          (unsigned long long)(now - gBgScanAt), gLink.scan.count, gBgScanSeed,
+          publish ? "published" : "not published: the list published before stays");
+     if (publish) publishScan(owner, gLink.scan, gArgs.bssid != 0);
++  }
++}
++
++int stopScan(uint32_t id);
++void nameScanStop(int error, const char *why);
++// Y700-WF (WF12): ported from reference A v0.10.3 (4763145); a running background scan is stopped for it (reference A waits for its end).
++// Each turn of level 7's loops: the menu's ask for a name taken when the loop may take the channel away (`mayScan`: no station,
++// or one associated with its port open, as a background scan's); its scans sent and awaited; at
++// their end the list is published (the probe answers' names in it) and the ask answered. An ask the loop may not take waits.
++__attribute__((noinline)) void nameScanTurn(IOService *owner, uint64_t now, bool mayScan)
++{
++  if (nameScanActive(gNameScan) && now > gNameScanAt + kY700NameWaitMs) {   // Codex WF12: a transport that stays busy must not keep it for good
++    nameScanStop(ETIMEDOUT, "out of time");
++    return;
++  }
++  if (!nameScanActive(gNameScan)) {
++    if (!mayScan || !gProfileLock) return;
++    uint8_t ssid[kSsidMax] = {};
++    uint32_t length = 0, serial = 0;
++    IOLockLock(gProfileLock);
++    if (gNameAsk.serial && gNameAsk.taken != gNameAsk.serial) {
++      serial = gNameAsk.taken = gNameAsk.serial;
++      length = gNameAsk.ssidLength;
++      for (uint32_t i = 0; i < kSsidMax; ++i) ssid[i] = gNameAsk.ssid[i];
++    }
++    IOLockUnlock(gProfileLock);
++    if (!serial) return;
++    if (gBgScan == kBgScanSent) {   // an idle round cut short counts for nothing (userStopScans); the next one after 10 s
++      const int rc = stopScan(gBgScanIdNow);
++      if (gBgScanIdle && gLink.scan.round) --gLink.scan.round;
++      gBgScanIdle = false;
++      gBgScan = kBgScanOver;
++      gBgScanNext = now + 10000;
++      note("level 7: PianoWifiNamedScanV1 the background scan is cut short for it (stop %s)", rc == 1 ? "sent" : "refused or timed out");
++    }
++    nameScanBegin(gNameScan, ssid, length);
++    for (uint32_t i = 0; i < kSsidMax; ++i) ssid[i] = 0;
++    gNameServing = serial;
++    gNameScanAt = now;
++    gNameProbesBefore = gLink.scan.probes;
++    note("level 7: PianoWifiNamedScanV1 the menu asks for a network of %u byte(s) the list does not name: probes that name it, "
++         "%s", unsigned(length), gSta.step == kStaAssociated ? "beside the association" : "no station");
++  }
++  static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
++  switch (nameScanRun(gNameScan, &gLink.chanList, gLink.options.vdevId, kY700NameScanMs, now, request)) {
++  case kNameScanSend: {
++    const uint32_t kind = gNameScan.kind;
++    WmiWriter w;
++    const uint32_t n = wmiBuildStartScan(w, gL8Out, sizeof gL8Out, request);
++    const int rc = n ? linkSendWmi(gLink, gL8Out, n) : -1;
++    if (rc == 0) return;   // the transport is busy: the next turn
++    if (rc == 1) nameScanSent(gNameScan, request, now);
++    else nameScanNotSent(gNameScan);
++    note("level 7: PianoWifiNamedScanV1 scan %s: active, a probe naming the network, %u channel(s): %s",
++         kind == 1 ? "5 GHz" : "2.4 GHz", request.channelCount, rc == 1 ? "asked for" : "NOT sent");
++    return;
+   }
++  case kNameScanOver: {
++    const uint32_t ran = gNameScan.ran, refused = gNameScan.refused, late = gNameScan.late;
++    if (ran) publishScan(owner, gLink.scan, gArgs.bssid != 0);
++    note("level 7: PianoWifiNamedScanV1 done after %llu ms: %u scan(s) ended, %u refused, %u out of time; %u probe answer(s), "
++         "%u network(s) in the list, %s",
++         (unsigned long long)(now - gNameScanAt), ran, refused, late, gLink.scan.probes - gNameProbesBefore, gLink.scan.count,
++         ran ? "published" : "not published");
++    uint32_t nameless[3] = {};   // Y700-WF (WF12): 5 GHz we may probe, 5 GHz we may only listen on (radar, or outside the domain), 2.4 GHz
++    for (uint32_t i = 0; i < gLink.scan.count; ++i) {
++      const ScanEntry &e = gLink.scan.entries[i];
++      RegChannel on;
++      if (e.hidden || !e.ssidLength) ++nameless[e.freq < 4900 ? 2 : regChannel(gLink.reg, e.freq, on) && on.allowed && !on.passive && !on.radar ? 0 : 1];
++    }
++    note("level 7: WF12: still nameless in the list: %u on 5 GHz channels probed, %u on 5 GHz channels we may not probe (radar), %u on "
++         "2.4 GHz", nameless[0], nameless[1], nameless[2]);
++    nameAnswer(gNameServing, ran ? 0 : EIO);
++    gNameServing = 0;
++    return;
++  }
++  default:
++    return;
++  }
+ }
+ 
+ // Boot 10r: the join's HT/VHT choice logged once its device is started, and a change of machdep.piano_wifi_phy turned into a
+@@ -5673,7 +6591,8 @@
+       return;
+     }
+     uint8_t *f = slots.va + tid * kBaFrameSlot;
+-    const uint32_t length = baBuildResponse(f, kBaFrameSlot, gSta.env.ownMac, gSta.bssid, ++gSta.seq, t.req, t.ans);
++    uint32_t length = baBuildResponse(f, kBaFrameSlot, gSta.env.ownMac, gSta.bssid, ++gSta.seq, t.req, t.ans);
++    if (length) length = y700Protect(gSta, f, length, kBaFrameSlot);   // Y700-WF (WF12): protected with PMF, or the access point drops it
+     MgmtTx tx;
+     tx.vdevId = gSta.options.vdevId;
+     tx.descId = kBaDescBase | ((++gBa.responses & 0xfffffu));
+@@ -5822,27 +6741,49 @@
+   return nullptr;
+ }
+ 
++// Y700-WF (WF12): reference A 4763145: userStopScans' stop, its own function now.
++// Asks the firmware to stop scan `id`; 1 when the command went out.
++int stopScan(uint32_t id)
++{
++  WmiScanRequest request;
++  request.scanId = id;
++  WmiWriter w;
++  uint8_t command[64];
++  const uint32_t n = wmiBuildStopScan(w, command, sizeof command, request);
++  int rc = 0;
++  const uint64_t until = nowMs() + 300;
++  do {
++    rc = n ? linkSendWmi(gLink, command, n) : -1;
++    if (rc) break;
++    linkRun(gLink, nowMs());
++    IOSleep(2);
++  } while (nowMs() < until);
++  return rc;
++}
++
++// The menu's scan for a name ends before it ran out (a stop, a join that takes the radio, the level's end): its running scan
++// stopped, its ask answered with `error` (the front end answers the SCAN_REQ from the list).
++void nameScanStop(int error, const char *why)
++{
++  if (!nameScanActive(gNameScan)) return;
++  const int rc = gNameScan.sent && !gNameScan.done ? stopScan(gNameScan.scanId) : 1;
++  nameScanEnd(gNameScan);
++  nameAnswer(gNameServing, error);
++  gNameServing = 0;
++  note("level 7: PianoWifiNamedScanV1 the scan for a name ends early: %s (stop %s) -> %d", why,
++       rc == 1 ? "sent or not needed" : "refused or timed out", error);
++}
++
+ __attribute__((noinline)) void userStopScans()
+ {
+   const uint32_t ids[2] = {gBgScan == kBgScanSent ? gBgScanIdNow : 0u,
+                            gSta.scanAsked && !gSta.scanDone ? gSta.scanId : 0u};
+   for (uint32_t id : ids) {
+     if (!id) continue;
+-    WmiScanRequest request;
+-    request.scanId = id;
+-    WmiWriter w;
+-    uint8_t command[64];
+-    const uint32_t n = wmiBuildStopScan(w, command, sizeof command, request);
+-    int rc = 0;
+-    const uint64_t until = nowMs() + 300;
+-    do {
+-      rc = n ? linkSendWmi(gLink, command, n) : -1;
+-      if (rc) break;
+-      linkRun(gLink, nowMs());
+-      IOSleep(2);
+-    } while (nowMs() < until);
++    const int rc = stopScan(id);
+     note("PianoWifiPowerLifecycleV1 stop scan: %s", rc == 1 ? "sent" : "transport refused or timed out");
+   }
++  nameScanStop(ECANCELED, "the radio's user control or a join");   // Y700-WF (WF12)
+   // an idle round cut short counts for nothing (PianoWifiScanExpireV1)
+   if (gBgScanIdle && gBgScan == kBgScanSent && gLink.scan.round) --gLink.scan.round;
+   gBgScanIdle = false;
+@@ -6011,6 +6952,7 @@
+     const WifiJoinRequest request = joinRequest();
+     if (gUserControl.allowed(user) && request.canStart(now)) {
+       if (gBgScan == kBgScanSent) userStopScans();
++      nameScanStop(ECANCELED, "a join takes the radio");   // Y700-WF (WF12)
+       break;
+     }
+     gUserControl.stopped(user);  // no station exists between joins
+@@ -6019,10 +6961,12 @@
+     linkRun(gLink, now);
+     countryTurn(owner, now, false);
+     if (gArgs.level >= 8) level8Turn(now);
++    y700IdleTrackWait();   // Y700-WF (WF8): the idle ring while the menu's join is waited for (the background scans' commands)
+     if (request.nativeOwner && gArgs.bgScanS) {
+       if (gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
+       bgScanTurn(owner, now, 0, false, true);
+     }
++    nameScanTurn(owner, now, true);   // Y700-WF (WF12)
+     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
+     IOSleep(20);
+   }
+@@ -6053,6 +6997,7 @@
+          poolQueues ? "fresh memory of the pool" : (joins % 2 == 0 ? "the second block" : "the first block"));
+   profileBeforeJoin(joins == 1 ? "at the join's start" : "before the rejoin");
+   o.phy = __atomic_load_n(&gPhyWanted, __ATOMIC_ACQUIRE);
++  if (o.phy == kY700PhyHt20) o.phy = kPhyHt, o.y700Ht20 = true;   // Y700-WF (WF12)
+   o.kickoutEnds = gArgs.kickoutEnds != 0;
+   o.scanFirst = gRejoinScanCause != 0;
+   if (o.scanFirst)
+@@ -6084,6 +7029,8 @@
+       restartTurn(owner, now, firstOpenAt, stopping);
+       bgScanTurn(owner, now, firstOpenAt, stopping);
+     }
++    // Y700-WF (WF12)
++    nameScanTurn(owner, now, !stopping && gSta.step == kStaAssociated && gSta.authorized && !gSta.disconnect);
+     const uint32_t user = gUserControl.read();
+     const WifiJoinRequest request = joinRequest();
+     if (!stopping && (gUserControl.pending(user) || gUserControl.radioStop())) {
+@@ -6182,9 +7129,13 @@
+            gSta.bssidGiven ? "given" : "not given");
+     }
+     staRunOnce(now);
++    y700IdleTrack(7, gSta.step, gLink.srngSent, gLink.commands + gLink.controlMessages, staStepName(gSta.step));   // Y700-WF (WF7)
+     if (gSta.outLength) {
+       const int rc = linkSendWmi(gLink, gSta.out, gSta.outLength);
++      if (rc == 1) y700LogStaCommand(gSta.out, gSta.outLength);   // Y700-WF (WF5)
+       if (rc == 1) staSent(gSta, now);
++      // Y700-WF (WF7, Codex WF7 round 2 P1): right after each command too, before the next turn takes its answer
++      if (rc == 1) y700IdleTrack(7, gSta.step, gLink.srngSent, gLink.commands + gLink.controlMessages, staStepName(gSta.step));
+       else if (rc == 0) ++sendWaits;
+       else {
+         why = "the copy engine refused a command";
+@@ -6203,6 +7154,8 @@
+     if (gL8.on && gSta.step != kStaProfileWait) waitForTx(txBlocked);
+     else IOSleep(gSta.step == kStaProfileWait ? 20 : 2);
+   }
++  // Y700-WF (WF12): the next pass may be a rejoin whose own scans need the radio, or the loop's end
++  nameScanStop(ECANCELED, "the station's join ended");
+   const uint64_t finishedAt = nowMs();
+   recordAppleJoin(generation, 2, finishedAt);
+   // an end that was not ours (the firmware's beacon miss, the access point's deauthentication or disassociation, a kickout with
+@@ -6281,6 +7234,7 @@
+   }
+   break;
+   }   // the rejoin's loop
++  nameScanStop(ENXIO, "level 7 ends");   // Y700-WF (WF12)
+   if (why) note("level 7: the loop ended early: %s (step %d: %s)", why, gSta.step, staStepName(gSta.step));
+   const bool done = gSta.step == kStaDone;
+   const int at = done ? gSta.step : gSta.failedStep;
+@@ -6489,6 +7443,24 @@
+   // Registered so that a lookup by class finds it: PianoWifiEthernet copies the scan list and the virtual device's address from
+   // this driver's properties (boot 10a: unregistered, it found nothing and kept its own default address).
+   registerService();
++  // Y700-WF: the ladder starts here, once, for stages 1-3 (no firmware needed) and for 4-8 when the holder kexts serve the
++  // firmware. Without them (the desk collection) levels 4-8 start from setProperties below, on the last chunk of the user-space
++  // upload, as reference A does; the wait for it has no time-out (docs/wifi-macos.md 6.5).
++  if (gArgs.level >= 1 && (gArgs.level <= 3 || (gArgs.level <= 8 && y700_wifi_firmware_builtin()))) {
++    thread_t worker = nullptr;
++    retain();
++    __atomic_store_n(&hardwareWorkerStarted, true, __ATOMIC_RELEASE);
++    if (kernel_thread_start(&PianoWifi::thread, this, &worker) != KERN_SUCCESS) {
++      __atomic_store_n(&hardwareWorkerStarted, false, __ATOMIC_RELEASE);
++      release();
++      note("Y700-WF: the ladder's thread could not start: nothing runs");
++    } else {
++      thread_deallocate(worker);
++      note("Y700-WF: the ladder's thread started (stage %u)", gArgs.level);
++    }
++  } else if (gArgs.level >= 4 && gArgs.level <= 8) {
++    note("Y700-WF: stage %u waits for the firmware upload (no holder kexts in this collection; no time-out)", gArgs.level);
++  }
+   return true;
+ }
+ 
+@@ -6504,10 +7476,12 @@
+   bool complete = false;
+   IOReturn status = erhai_wifi_accept_firmware(firmwareUpload, OSDynamicCast(OSDictionary, dict->getObject("WifiFirmware")),
+                                               offset->unsigned64BitValue(), &complete);
+-  if (status == kIOReturnSuccess && complete) {
++  bool idle = false;   // Y700-WF: the ladder's thread starts at most once (start() may have started it)
++  if (status == kIOReturnSuccess && complete && !__atomic_compare_exchange_n(&hardwareWorkerStarted, &idle, true, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++    IOLog("PianoWifi: Y700-WF: firmware accepted, the ladder's thread already runs\n");
++  } else if (status == kIOReturnSuccess && complete) {
+     thread_t worker = nullptr;
+     retain();
+-    __atomic_store_n(&hardwareWorkerStarted, true, __ATOMIC_RELEASE);
+     if (kernel_thread_start(&PianoWifi::thread, this, &worker) != KERN_SUCCESS) {
+       __atomic_store_n(&hardwareWorkerStarted, false, __ATOMIC_RELEASE);
+       erhai_wifi_release_firmware();
+@@ -6547,6 +7521,7 @@
+ // (docs/power.md §4), and the waiting happens on a thread of its own.
+ IOReturn PianoWifi::setPowerState(unsigned long state, IOService *)
+ {
++  if (gArgs.level <= 8) return pianopower::kAckNow;   // Y700-WF: this build never stops the radio at a sleep (desks do not sleep)
+   if (!__atomic_load_n(&hardwareWorkerStarted, __ATOMIC_ACQUIRE)) return pianopower::kAckNow;
+   // piano-wifi-sleepoff=0 (boot 10k's way; its firmware died during a 60 s sleep): the radio stays on. Nothing is
+   // stopped; the ladder's thread is frozen with every other while the system is suspended, and at the wake it finds the
+@@ -6627,7 +7602,9 @@
+             "here)\n");
+     }
+   }
+-  if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) stopRadio("shutdown");
++  // Y700-WF: not in this build (stages 1-8: the ladder's thread may be powering levels 2-5, a restart's pass included, and stopRadio
++  // waits only for the link's level; the SoC's reset ends the radio as it ends the boot)
++  if (gArgs.level > 8 && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) stopRadio("shutdown");
+   IOService::systemWillShutdown(specifier);
+ }
+ 
+@@ -6729,6 +7706,7 @@
+   const bool restarts = gArgs.level >= 8 && gArgs.restart;
+   for (uint32_t pass = 1;; ++pass) {
+     const int end = runPass(pass, power, opt);
++    y700_wifi_ladder_end(gPass.level, gPass.failed ? 1 : 0, piano_wifi_stage);   // Y700-WF: the LADDER line
+     if (!restarts) {
+       // a stop that found the ladder still at work left the power-down to it (review F4)
+       if (gRadioStopped && __atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
+@@ -6781,6 +7759,7 @@
+   gWcn.rails.blind = int(gArgs.blind);
+   int rc = piano_wcn_pmu_lock(&gWcn.rails, 1);
+   if (!rc) {
++    y700_wifi_before_rails();   // Y700-WF: 5aaee9's four wlan_pdc AOSS QMP messages (y700-wifi-pdc=0: none)
+     rc = piano_wcn_rails_get(&gWcn.rails, PIANO_WCN_WLAN);
+     for (unsigned i = 0; i < kRailCount; ++i) {
+       const auto &r = gWcn.rails.rail[i];
+@@ -6794,6 +7773,7 @@
+     } else {
+       ranPowerUp = true;
+       rc = powerUp(power, gHw, opt);
++      if (!rc) y700_wifi_after_power();   // Y700-WF: 5aaee9's GPIO 202 low, only with y700-wifi-sol=1
+       if (rc) wcnPut();
+     }
+     piano_wcn_pmu_lock(&gWcn.rails, 0);
+@@ -6826,6 +7806,7 @@
+   static LinkState gLadderLinkState;   // static, as the surveys: the ladder's stack stays small
+   LinkState &link = gLadderLinkState;
+   renew(link);
++  gPcieTouched = true;   // Y700-WF
+   rc = linkUp(link, power, gHw, opt);
+   reportLink(link);
+   writeSummary("level 3");
+@@ -6849,7 +7830,7 @@
+   // translation, iovaWindow below, in place).
+   if (pass > 1) {
+     note("level 3: the SMMU's stream for the endpoint is kept from pass 1");
+-  } else if (gArgs.smmu) {
++  } else if (gArgs.smmu && gArgs.level >= 4) {   // Y700-WF: the stream is set up only for level 4, never by stages 1-3
+     stage(kStepBar + 1, "the SMMU: the endpoint's stream through a bypass context bank");
+     if (!smmuStream(kStreamEndpoint)) {
+       stage(-(kStepBar + 1), "level 3: the endpoint's SMMU stream was not set up; no DMA is started");
+@@ -6860,7 +7841,7 @@
+     }
+     if (gArgs.smmu >= 2) (void)smmuStream(kStreamRoot);
+   } else {
+-    note("level 3: piano-wifi-smmu=0: the SMMU is untouched (level 4 then needs stream 0x1401 to bypass already)");
++    note("level 3: the SMMU is untouched (Y700-WF: stages 1-3 never write it; piano-wifi-smmu=%u)", gArgs.smmu);
+   }
+   if (gArgs.level < 4) return kPassEnd;
+   if (stopAsked()) return kPassEnd;
+--- a/PianoWifi/WifiDp.h
++++ b/PianoWifi/WifiDp.h
+@@ -87,6 +87,7 @@
+   uint32_t relBySource[8] = {}, relRxdmaError[32] = {}, relReoError[32] = {}, relGroup = 0, relUnicast = 0;
+   DpRelRecord rel[kDpRelRecords];   // the first kDpRelRecords releases
+   uint32_t relRecorded = 0;
++  uint32_t y700Amsdu = 0, y700AmsduBytes = 0;   // Y700-WF (WF12): delivered frames that shared their MPDU with others (A-MSDU)
+   uint32_t lastEapolLength = 0, lastDecap = 0, lastErrors = 0, lastPushReason = 0, lastErrorCode = 0;
+   // transmit
+   uint32_t txFrames = 0, txBytes = 0, txNoBuffer = 0, txRingFull = 0, txTooLong = 0, txNotReady = 0, txCompletions = 0,
+@@ -109,6 +110,7 @@
+   uint32_t reoCookieCfg = 0, wbmCookieConvert = 0;   // read back at programming, for the log (WifiHw.h)
+   uint32_t probeGen = 0, probeIdleMisc = 0;          // block 0's two reads
+   uint32_t blocksDone = 0;                           // how many of dpProgramBlocks' blocks ran
++  bool y700IdleDone = false;                         // Y700-WF (WF7): the idle link ring's block ran (it is the second now)
+   DpStats st;
+ };
+ 
+@@ -131,6 +133,12 @@
+   ++dp.writes;
+   io.write(io.ctx, address, value);
+ }
++// Y700-WF (WF6): a ring pointer's update after its set-up: through io.pointer (the shadow register, Y700WifiShadow.h) when there is one.
++inline void pointer(Dp &dp, const ChipIo &io, uint32_t address, uint32_t value)
++{
++  ++dp.writes;
++  (io.pointer ? io.pointer : io.write)(io.ctx, address, value);
++}
+ 
+ inline bool plan(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, uint32_t r0, uint32_t r2, uint32_t ringId,
+                  uint8_t *pointers, uint64_t pointersBus, uint32_t &index)
+@@ -199,7 +207,7 @@
+ inline void publishTail(Dp &dp, const ChipIo &io, CeRing &r)
+ {
+   mb();
+-  write(dp, io, r.r2 + 4, r.ours * r.words);
++  pointer(dp, io, r.r2 + 4, r.ours * r.words);   // Y700-WF (WF6)
+ }
+ 
+ inline uint32_t pending(const CeRing &r)
+@@ -211,6 +219,24 @@
+ // The cookie of a buffer address info (bits 31:12 of its second word), and its address.
+ inline uint32_t cookieOf(const uint8_t *e) { return get32(e + 4) >> 12; }
+ inline uint64_t addrOf(const uint8_t *e) { return uint64_t(get32(e)) | uint64_t(get32(e + 4) & 0xffu) << 32; }
++
++// Y700-WF (WF7, docs/wifi-plan.md section 15): the link descriptors' cookies. The form is a fact from UniXNU_elden, which read it in this
++// tablet's own host driver: the number of the 4 KiB page (32 descriptors of 128 bytes) plus 0x400 above bit 9, the place in the page below.
++// So none is 0 (Linux's, of another form, are never 0 either; reference A's first one was), and 32768 of them fit into the 20 bits.
++// y700LinkIndex reads one back: false for any other cookie.
++constexpr uint32_t kY700LinkCookieBase = 0x400, kY700LinkCookieShift = 9, kY700LinkPerPage = 32;
++constexpr uint32_t y700LinkCookie(uint32_t i)
++{
++  return (((i / kY700LinkPerPage) + kY700LinkCookieBase) << kY700LinkCookieShift) | (i % kY700LinkPerPage);
++}
++inline bool y700LinkIndex(uint32_t cookie, uint32_t &index)
++{
++  const uint32_t page = cookie >> kY700LinkCookieShift;
++  if (page < kY700LinkCookieBase || (cookie & ((1u << kY700LinkCookieShift) - 1u) & ~(kY700LinkPerPage - 1u))) return false;
++  index = (page - kY700LinkCookieBase) * kY700LinkPerPage + (cookie % kY700LinkPerPage);
++  return true;
++}
++static_assert(y700LinkCookie(0) == 0x80000u && y700LinkCookie(32766) == 0xffe1eu && y700LinkCookie(32767) <= 0xfffffu, "never 0, 20 bits");
+ 
+ }  // namespace dpdetail
+ 
+@@ -305,6 +331,15 @@
+   }
+ }
+ 
++// Y700-WF (WF7, docs/wifi-plan.md section 15): which block runs at `place`. The WBM idle link ring comes right after the reads, before every
++// data ring, as in the Linux capture on this tablet (ring 120 at +677 ms, the TCL and WBM2SW rings at +713 ms; UniXNU_elden has it
++// there too). The data rings follow in reference A's order, where the idle ring was the sixth.
++constexpr uint32_t y700BlockAt(uint32_t place)
++{
++  if (place == kDpBlockProbe + 1) return kDpBlockIdle;
++  return place > kDpBlockProbe && place <= kDpBlockIdle ? place - 1 : place;
++}
++
+ // The rings' registers, the idle link ring filled with every link descriptor, and the reorder unit's set-up, block by block.
+ // `trace(ctx, block)` runs before each block's first access (the owner logs it and lets the console take the line); blocks
+ // above `lastBlock` are left out, and then the data path is not "programmed" (nothing polls a half-made set of rings).
+@@ -313,8 +348,11 @@
+ {
+   using namespace dpdetail;
+   if (!dp.planned) return;
+-  for (uint32_t block = 0; block < kDpBlocks; ++block) {
+-    if (block > lastBlock) return;
++  dp.y700IdleDone = false;
++  // Y700-WF (WF7): `lastBlock` and blocksDone count places (y700BlockAt); a block keeps its number
++  for (uint32_t place = 0; place < kDpBlocks; ++place) {
++    if (place > lastBlock) return;
++    const uint32_t block = y700BlockAt(place);
+     trace(block);
+     switch (block) {
+     case kDpBlockProbe:
+@@ -328,16 +366,17 @@
+     case kDpBlockRel: program(dp, io, dp.rel3, false); break;
+     case kDpBlockIdle: {
+       program(dp, io, dp.idle, true, true);
+-      // each link descriptor one entry of the idle ring (its address, manager "WBM idle descriptor list", cookie = its index)
++      // each link descriptor one entry of the idle ring (its address, manager "WBM idle descriptor list", cookie y700LinkCookie's: WF7)
+       for (uint32_t i = 0; i < dp.linkDescs; ++i) {
+         uint8_t *e = dp.idle.va + i * dp.idle.words * 4;
+         const uint64_t bus = dp.linkBus + uint64_t(i) * kDpLinkDescBytes;
+         put32(e, uint32_t(bus & 0xffffffffu));
+-        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (i & 0xfffffu) << 12);
++        put32(e + 4, uint32_t((bus >> 32) & 0xffu) | kDpRbmIdleDescDev0 << 8 | (y700LinkCookie(i) & 0xfffffu) << 12);
+       }
+       dp.idle.ours = dp.linkDescs;
+       dmaWmb();
+-      write(dp, io, dp.idle.r2, dp.idle.ours * dp.idle.words);
++      pointer(dp, io, dp.idle.r2, dp.idle.ours * dp.idle.words);   // Y700-WF (WF6): Linux's SHADOW[19] 0x948 = 0xfffe
++      dp.y700IdleDone = true;   // Y700-WF (WF7)
+       break;
+     }
+     case kDpBlockReoSetup: {
+@@ -358,7 +397,7 @@
+     }
+     default: break;
+     }
+-    dp.blocksDone = block + 1;
++    dp.blocksDone = place + 1;   // Y700-WF (WF7)
+   }
+   dp.programmed = true;
+ }
+@@ -374,6 +413,16 @@
+   return (dp.reoCookieCfg & kDpReoCookieEnables) || (dp.wbmCookieConvert & kDpWbmCookieEnables);
+ }
+ 
++// Y700-WF (docs/wifi-plan.md section 11): the bank this firmware's own host gives a station with index search: Ethernet encapsulation
++// and index lookup, no AddrX/AddrY search, no vdev-ID check (0x204: a fact from UniXNU_elden, which read that host driver and completed
++// WPA2 with it on this tablet and firmware). kDpBankStation (0x4a04, Linux's) adds AddrY and the
++// vdev-ID check; with it, on this firmware (desk-wifi-join-m1, 2026-12-14), the TCL took the first EAPOL frame, nothing completed
++// and the chip died about 220 ms later.
++constexpr uint32_t kDpBankStationY700 = kDpBankEncapEthernet | kDpBankIndexLookup;
++static_assert(kDpBankStationY700 == 0x204u, "the Y700 station bank");
++// Y700-WF: a transmit buffer's cookie is its index plus one (never 0, as this chip's own hosts give it: a fact from UniXNU_elden).
++constexpr uint32_t kDpTxCookieBase = 1;
++
+ // The transmit side for a joined station: the bank's configuration (bank 0), the TCL metadata naming the device and its radio,
+ // and the access point's search index (the peer map's hardware peer and hash, which only the second and third peer-map forms
+ // carry; the first gives none, and then they are 0, as this chip's host leaves them).
+@@ -386,7 +435,7 @@
+   dp.tclMetadata = kDpTclMetaVdevType | (vdevId & 0xffu) << kDpTclMetaVdevShift | (pdevId & 0x3u) << kDpTclMetaPdevShift;
+   dp.searchIndex = searchIndex & 0xfffffu;
+   dp.cacheSet = cacheSet & 0xfu;
+-  write(dp, io, kDpTclBankConfig + 4 * dp.bank, kDpBankStation);
++  write(dp, io, kDpTclBankConfig + 4 * dp.bank, kDpBankStationY700);   // Y700-WF: the OEM station bank
+   dp.txReady = dp.programmed;
+ }
+ 
+@@ -444,10 +493,11 @@
+     } else {
+       ++dp.st.txOtherRelease;
+     }
+-    if (cookie < kDpTxBuffers && dp.tx[cookie].busy && addrOf(e) == dp.tx[cookie].bus) {
+-      dp.tx[cookie].busy = false;
+-      dp.tx[cookie].nextFree = uint16_t(dp.freeTx);
+-      dp.freeTx = cookie;
++    const uint32_t index = cookie - kDpTxCookieBase;   // Y700-WF: cookies start at 1 (0 wraps to a value out of range)
++    if (index < kDpTxBuffers && dp.tx[index].busy && addrOf(e) == dp.tx[index].bus) {
++      dp.tx[index].busy = false;
++      dp.tx[index].nextFree = uint16_t(dp.freeTx);
++      dp.freeTx = index;
+     } else ++dp.st.txBadCookie;
+     r.ours = (r.ours + 1) % r.entries;
+     moved = true;
+@@ -489,7 +539,7 @@
+   b.busy = true;
+   uint8_t *e = r.va + r.ours * r.words * 4;
+   put32(e + 0, uint32_t(b.bus & 0xffffffffu));
+-  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer) & 0xfffffu) << 12);
++  put32(e + 4, uint32_t((b.bus >> 32) & 0xffu) | kDpRbmSw0 << 8 | (uint32_t(buffer + kDpTxCookieBase) & 0xfffffu) << 12);   // Y700-WF
+   put32(e + 8, (dp.bank & 0x3fu) << kDpTclBankShift);                          // a buffer, bank 0
+   put32(e + 12, (dp.tclMetadata & 0xffffu) << kDpTclCmdNumShift);
+   put32(e + 16, length & 0xffffu);                                              // no offset, not to the firmware
+@@ -498,7 +548,7 @@
+   put32(e + 28, 0);
+   r.ours = (r.ours + 1) % r.entries;
+   dmaWmb();
+-  write(dp, io, r.r2, r.ours * r.words);
++  pointer(dp, io, r.r2, r.ours * r.words);   // Y700-WF (WF6)
+   ++dp.st.txFrames;
+   dp.st.txBytes += length;
+   if (length >= 14 && frame[12] == 0x88 && frame[13] == 0x8e) ++dp.st.txEapol;
+@@ -509,6 +559,10 @@
+ enum DpRxKind : uint32_t { kDpRxEthernet = 0, kDpRxEapol = 1 };
+ 
+ namespace dpdetail {
++// Y700-WF (WF12): an MSDU that is not both the first and the last of its MPDU is one of an A-MSDU: the chip takes the A-MSDU apart and
++// puts each MSDU whole into a buffer of its own (Linux ath12k_dp_rx_process_msdu joins buffers only for `continuation`, whatever first
++// and last say). Reference A drops them (it accepts no A-MSDU in its block-ack agreements, and without an agreement its access points
++// sent none); rc1's access point sent them without any agreement: 11 of the 22 frames to us on 5 GHz, 3747 on 2.4 GHz, all lost here.
+ // One received MSDU out of its buffer: the descriptor's checks (done, no error, not null data, one buffer, Ethernet II, a
+ // length that fits), then deliver(kind, frame, length). `first`/`last`/`continuation` are the MSDU's place in its MPDU, as the
+ // ring entry (or, for a released buffer, the descriptor) gives it. Returns true when the frame was delivered.
+@@ -528,7 +582,7 @@
+     dp.st.lastErrors = info13 & kRxDescErrors;
+   } else if (info13 & kRxDescNullData) {
+     ++dp.st.rxNullData;
+-  } else if (!first || !last || continuation) {
++  } else if (continuation) {   // Y700-WF (WF12): not `!first || !last` (an A-MSDU's MSDUs, each whole in its buffer)
+     ++dp.st.rxMulti;   // an MSDU over more than one buffer: not at this level (2 KiB buffers carry 1500-byte frames)
+   } else if (decap != kRxDecapEthernet) {
+     ++dp.st.rxNotEthernet;
+@@ -539,6 +593,7 @@
+     const bool eapol = frame[12] == 0x88 && frame[13] == 0x8e;
+     ++dp.st.rxFrames;
+     dp.st.rxBytes += length;
++    if (!first || !last) ++dp.st.y700Amsdu, dp.st.y700AmsduBytes += length;   // Y700-WF (WF12)
+     if (eapol) {
+       ++dp.st.rxEapol;
+       dp.st.lastEapolLength = length;
+@@ -602,7 +657,8 @@
+     if (moved) publishTail(dp, io, r);
+   }
+   // ---- the reorder unit's exceptions (2026-11-20, WIFI-RX-STALL.md): the frames are dropped, their receive buffers are not.
+-  // An entry names an MSDU link descriptor (one of ours: its cookie is its index in the bank, its address that slot's) whose MSDU
++  // An entry names an MSDU link descriptor (one of ours: its cookie names its index in the bank (Y700-WF WF7: y700LinkIndex),
++  // its address that slot's) whose MSDU
+   // details carry the receive buffers, or, with buffer type MSDU, one receive buffer itself. Every such buffer goes back into the
+   // refill ring; passing the entries over leaked them until the refill ring was empty and nothing more was received. The link
+   // descriptor itself stays out of the idle list (1023 of them; the WBM keeps the idle ring's tail): counted, returned by the
+@@ -634,8 +690,9 @@
+         takeBack(e);
+         continue;
+       }
+-      const uint32_t index = cookieOf(e);
+-      if (!dp.linkVa || index >= dp.linkDescs || addrOf(e) != dp.linkBus + uint64_t(index) * kDpLinkDescBytes) {
++      uint32_t index = 0;   // Y700-WF (WF7)
++      if (!dp.linkVa || !y700LinkIndex(cookieOf(e), index) || index >= dp.linkDescs ||
++          addrOf(e) != dp.linkBus + uint64_t(index) * kDpLinkDescBytes) {
+         ++dp.st.excLinkForeign;
+         continue;
+       }
+--- a/PianoWifi/WifiHtt.h
++++ b/PianoWifi/WifiHtt.h
+@@ -48,6 +48,7 @@
+   uint32_t type = 0, vdevId = 0, peerId = 0, hwPeerId = 0, astHash = 0;
+   uint8_t mac[6] = {};
+   bool unmapped = false, hasSearch = false;
++  uint32_t y700Raw[8] = {}, y700RawWords = 0;   // Y700-WF (WF5): the message's first 8 words as they came (logged with the address masked)
+ };
+ constexpr unsigned kHttPeerMapsKept = 4;
+ 
+@@ -291,6 +292,8 @@
+     for (unsigned i = 0; i < 4; ++i) p.mac[i] = uint8_t(lo >> (8 * i));
+     p.mac[4] = uint8_t(word2 & 0xffu);
+     p.mac[5] = uint8_t((word2 >> 8) & 0xffu);
++    p.y700RawWords = length / 4 < 8 ? length / 4 : 8;   // Y700-WF (WF5)
++    for (uint32_t i = 0; i < p.y700RawWords; ++i) p.y700Raw[i] = get32(payload + 4 * i);
+     if (!unmap) {
+       const uint32_t word3 = length >= 16 ? get32(payload + 12) : 0;
+       if (type == kHttT2hPeerMap3) {
+--- a/PianoWifi/WifiCe.h
++++ b/PianoWifi/WifiCe.h
+@@ -29,6 +29,9 @@
+   void *ctx = nullptr;
+   uint32_t (*read)(void *ctx, uint32_t address) = nullptr;
+   void (*write)(void *ctx, uint32_t address, uint32_t value) = nullptr;
++  // Y700-WF (WF6): a ring pointer's update after its set-up (Linux's hal_srng_access_end): the owner's shadow register for it when the
++  // firmware took the shadow list (Y700WifiShadow.h), else the same window write as `write`. None: `write`.
++  void (*pointer)(void *ctx, uint32_t address, uint32_t value) = nullptr;
+ };
+ 
+ enum CeEvent : uint32_t { kCeNothing = 0, kCeReceived, kCeSent };
+@@ -102,6 +105,12 @@
+   ++ce.writes;
+   io.write(io.ctx, address, value);
+ }
++// Y700-WF (WF6): a ring pointer's update (a head we produce into, a tail we consume from): through io.pointer when there is one.
++inline void chipPointer(Ce &ce, const ChipIo &io, uint32_t address, uint32_t value)
++{
++  ++ce.writes;
++  (io.pointer ? io.pointer : io.write)(io.ctx, address, value);
++}
+ 
+ // One ring of a pipe, out of the arena: its descriptors and the word the chip writes its pointer into.
+ inline bool planRing(CeRing &r, Arena &arena, uint32_t entries, uint32_t words, uint32_t r0, uint32_t r2, uint32_t ringId,
+@@ -270,7 +279,7 @@
+     ++posted;
+   }
+   if (posted) {
+-    chipWrite(ce, io, pipe.dst.r2, pointerOf(pipe.dst, pipe.dst.ours));
++    chipPointer(ce, io, pipe.dst.r2, pointerOf(pipe.dst, pipe.dst.ours));   // Y700-WF (WF6)
+     ce.posted += posted;
+   }
+   return posted;
+@@ -316,7 +325,7 @@
+   pipe.txSlot[pipe.src.ours] = buffer;
+   out.length = length;
+   pipe.src.ours = (pipe.src.ours + 1) % pipe.src.entries;
+-  chipWrite(ce, io, pipe.src.r2, pointerOf(pipe.src, pipe.src.ours));
++  chipPointer(ce, io, pipe.src.r2, pointerOf(pipe.src, pipe.src.ours));   // Y700-WF (WF6)
+   ++ce.sent;
+   ce.bytesOut += length;
+   return true;
+@@ -378,7 +387,7 @@
+       ce.bytesIn += length;
+       deliver(kCeReceived, pipe.pipe, pipe.rx[buffer].va, length, meta & kCeDescMetaMask);
+     }
+-    if (moved) chipWrite(ce, io, pipe.status.r2 + 4, pointerOf(pipe.status, pipe.status.ours));
++    if (moved) chipPointer(ce, io, pipe.status.r2 + 4, pointerOf(pipe.status, pipe.status.ours));   // Y700-WF (WF6)
+   }
+   return seen;
+ }
+--- a/PianoWifi/WifiWlfw.h
++++ b/PianoWifi/WifiWlfw.h
+@@ -38,6 +38,7 @@
+ #include <stdint.h>
+ #include "WifiHw.h"
+ #include "WifiQmi.h"
++#include "Y700WifiShadow.h"   // Y700-WF (WF6): Linux's shadow register list
+ 
+ namespace pianowifi {
+ 
+@@ -513,7 +514,8 @@
+   case kWlfwStepIni:
+     return request(c, kWlfwWlanIni, [](QmiWriter &w) { qmiU8(w, 0x10, 1); });   // the firmware's own log on
+   case kWlfwStepCfg:
+-    c.shadowCount = c.shadow ? shadowList(c.shadowRegisters, kShadowRegisters, kShadowRingsPlanned, kShadowRingsPlannedCount) : 0;
++    // Y700-WF (WF6): Linux ath12k's 36 registers in its order (Y700WifiShadow.h), not reference A's planned list (capped at 40)
++    c.shadowCount = c.shadow ? y700ShadowList(c.shadowRegisters, kShadowRegisters) : 0;
+     return request(c, kWlfwWlanCfg, [&c](QmiWriter &w) { wlfwBuildCfg(w, c.shadowRegisters, c.shadowCount); });
+   case kWlfwStepMode:
+     return request(c, kWlfwWlanMode, [](QmiWriter &w) {
+--- a/PianoWifi/WifiSta.h
++++ b/PianoWifi/WifiSta.h
+@@ -30,6 +30,7 @@
+ #include "WifiDot11.h"
+ #include "WifiHtt.h"
+ #include "WifiWmi.h"
++#include "Y700WifiRsn.h"   // Y700-WF (WF11): WPA3 (SAE, PSK-SHA256, PMF): docs/status/wf11.md
+ 
+ namespace pianowifi {
+ 
+@@ -181,6 +182,7 @@
+   uint32_t frameWaitMs = kAssocFrameWaitMs, frameTries = kAssocFrameTries;
+   uint32_t holdMs = kAssocHoldMs;      // associated: how long the watch runs; 0: until the owner stops it
+   uint32_t rescans = 3, scanWaitMs = kScanWaitMsDefault;
++  bool y700Ht20 = false;   // Y700-WF (WF12): y700-wifi-phy=4: HT at 20 MHz on either band (to compare widths without a rebuild)
+   uint32_t maxCandidates = 4;          // how many access points of the name are tried, one after another (bit 10)
+   uint32_t paceMs = 20;                // between the many small commands of 704 and 707
+   int32_t minRssi5 = -82;              // a 5 GHz access point weaker than this loses to a stronger 2.4 GHz one
+@@ -242,6 +244,7 @@
+   uint8_t bssid[6] = {};
+   bool rsn = false;
+   uint8_t groupCipher = 0, pairwise = 0, akm = 0;
++  Y700StaRsn y700;   // Y700-WF (WF11): the profile's AKM permission and credential, the candidate's AKM, PMF, our RSN element, SAE
+   // the outbox: one command waiting to be sent, and what it is
+   uint8_t out[kStaOutBytes] = {};
+   uint32_t outLength = 0;
+@@ -445,6 +448,8 @@
+ // when the join must not be tried.
+ inline bool securityFits(Sta &s)
+ {
++  y700StaCandidate(s);   // Y700-WF (WF11): no RSN element of ours, no SAE, unless chosen below
++  if (s.security == 1 && (s.y700.allow & kY700ProfileAkmMask)) return y700SecurityFits(s);   // Y700-WF (WF11): SAE, PSK-SHA256
+   const ScanEntry &n = s.choice.net;
+   const ScanSecurity &sec = n.security;
+   if (s.security == 0) {   // open
+@@ -506,7 +511,7 @@
+     if ((f[0] & kDot11FcTypeMask) == kDot11FcTypeManagement && (f[0] & kDot11FcSubtypeMask) == subtype &&
+         (f[0] & 0x03) == 0)
+       bits |= kStaChkType;
+-    if (f[1] == 0) bits |= kStaChkFlags;
++    if ((f[1] & ~(s.y700.keyed && s.y700.pmf ? kY700FcProtected : 0)) == 0) bits |= kStaChkFlags;   // Y700-WF (WF12): or the Protected bit
+     if (uint32_t(f[22] | f[23] << 8) == uint32_t(s.seq) << kStaFrameSeqShift) bits |= kStaChkSeq;
+   }
+   if (s.env.ownMac && wmiMacUsable(s.env.ownMac)) bits |= kStaChkOwnUsable;
+@@ -549,6 +554,7 @@
+ 
+ inline bool postAuth(Sta &s)
+ {
++  if (s.y700.sae) return y700PostSae(s);   // Y700-WF (WF11): SAE's commit, then its confirm
+   const StaDma &d = s.env.frame[kStaFrameAuth];
+   const uint32_t length = dot11BuildAuth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq);
+   return length && postFrame(s, kStaFrameAuth, length, kDot11Auth);
+@@ -577,7 +583,9 @@
+   r.vht = s.phy.kind >= kPhyVht && s.choice.net.vhtCapSeen;
+   r.he = s.phy.kind == kPhyHe ? &s.phy.ownHe : nullptr;
+   r.wmm = s.phy.qos;
+-  const uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
++  uint32_t length = dot11BuildAssocRequest(d.va, d.bytes, r);
++  if (length && s.options.y700Ht20) y700Ht20Request(d.va, length);   // Y700-WF (WF12)
++  if (length && s.y700.own) length = y700AssocRsn(s, d.va, d.bytes, length);   // Y700-WF (WF11): our RSN element (AKM 6/8, PMF)
+   return length && postFrame(s, kStaFrameAssoc, length, kDot11AssocRequest);
+ }
+ 
+@@ -654,7 +662,7 @@
+   }
+   a.needPtk4Way = s.rsn;
+   a.needGtk2Way = false;
+-  a.pmf = false;
++  a.pmf = s.y700.pmf;   // Y700-WF (WF11): management frame protection negotiated (AKM 6/8 with the access point's MFPC)
+   a.newAssoc = true;
+   return post(s, [&](WmiWriter &w, uint8_t *b, uint32_t c) { return assocBuildPeerAssoc(w, b, c, a); });
+ }
+@@ -662,6 +670,7 @@
+ inline bool postVdevStart(Sta &s)
+ {
+   // boot 10r: the candidate's HT/VHT choice, made here (its first use) and kept for the association and the peer's
++  if (s.options.y700Ht20) y700Ht20Network(s.choice.net);   // Y700-WF (WF12)
+   s.phy = phyChoose(s.choice.net, s.options.phy, s.options.chains, s.choice.band5, s.choice.freq,
+                     s.env.heRadio, s.env.svc11ax, s.env.reg, (s.options.flags & kStaFlagRadarOk) != 0);
+   VdevStart v;
+@@ -763,21 +772,19 @@
+ inline constexpr uint8_t kProbeIes24[] = {kDot11ElementRates, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
+                                           kDot11ElementExtRates, 4, 0x30, 0x48, 0x60, 0x6c};
+ 
+-// Level 7's own scan number `n` (0, 1, ...): with bit 9 the first is an active scan with a directed probe on the 5 GHz
+-// channels the station may transmit on, the second the same on 2.4 GHz (a network that hides its name answers only a probe
+-// that names it), and the rest passive over every channel; without bit 9 all are passive. Returns the kind (1, 2, 3).
+-inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req)
++// Y700-WF (WF12): reference A v0.10.3 (4763145) took this out of planScan, unchanged, for the menu's scans too.
++// A scan's channels and probes by kind: 1, an active scan with a directed probe naming `ssid` on the 5 GHz channels the station
++// may transmit on; 2, the same on 2.4 GHz (a network that hides its name answers only a probe that names it); 3, passive over
++// every channel. A kind with no channel of its own becomes 3. Returns the kind planned; the identifiers are the caller's.
++// Level 7's own scans and the menu's scans for a name (WifiNameScan.h) plan with it.
++inline uint32_t planDirected(WmiScanRequest &req, const ChanList *chanList, uint32_t kind, const uint8_t *ssid,
++                             uint32_t ssidLength)
+ {
+-  renew(req);
+-  req.scanId = kAssocScanId + n;
+-  req.requestorId = kWmiScanRequestorId;
+-  req.vdevId = s.options.vdevId;
+-  uint32_t kind = (s.options.flags & kStaFlagDirected) ? (n == 0 ? 1u : n == 1 ? 2u : 3u) : 3u;
+   for (int pass = 0; pass < 2; ++pass) {
+     req.channelCount = 0;
+-    if (s.env.chanList && s.env.chanList->count) {
+-      for (uint32_t i = 0; i < s.env.chanList->count && req.channelCount < sizeof req.channels / sizeof req.channels[0]; ++i) {
+-        const ChanListEntry &e = s.env.chanList->entry[i];
++    if (chanList && chanList->count) {
++      for (uint32_t i = 0; i < chanList->count && req.channelCount < sizeof req.channels / sizeof req.channels[0]; ++i) {
++        const ChanListEntry &e = chanList->entry[i];
+         const bool five = e.freq >= 4900, passive = (e.info & kWmiChanInfoPassive) != 0;
+         if (kind == 1 && (!five || passive)) continue;
+         if (kind == 2 && (five || passive)) continue;
+@@ -799,14 +806,26 @@
+   }
+   req.passive = kind == 3;
+   if (kind != 3) {
+-    req.ssidLength = s.ssidLength;
+-    for (uint32_t i = 0; i < s.ssidLength && i < kSsidMax; ++i) req.ssid[i] = s.ssid[i];
++    req.ssidLength = ssidLength;
++    for (uint32_t i = 0; i < ssidLength && i < kSsidMax; ++i) req.ssid[i] = ssid[i];
+     req.extraIe = kind == 1 ? kProbeIes5 : kProbeIes24;
+     req.extraIeLength = kind == 1 ? uint32_t(sizeof kProbeIes5) : uint32_t(sizeof kProbeIes24);
+   }
+   return kind;
+ }
+ 
++// Level 7's own scan number `n` (0, 1, ...): with bit 9 the first is kind 1 (directed, 5 GHz), the second kind 2 (directed,
++// 2.4 GHz), the rest kind 3 (passive); without bit 9 all are passive. Returns the kind (1, 2, 3).
++inline uint32_t planScan(const Sta &s, uint32_t n, WmiScanRequest &req)
++{
++  renew(req);
++  req.scanId = kAssocScanId + n;
++  req.requestorId = kWmiScanRequestorId;
++  req.vdevId = s.options.vdevId;
++  const uint32_t kind = (s.options.flags & kStaFlagDirected) ? (n == 0 ? 1u : n == 1 ? 2u : 3u) : 3u;
++  return planDirected(req, s.env.chanList, kind, s.ssid, s.ssidLength);   // Y700-WF (WF12)
++}
++
+ }  // namespace stadetail
+ 
+ // The machine begins: the owner's environment and options, and a deadline for the profile.
+@@ -822,11 +841,16 @@
+   const bool bssidGiven = s.bssidGiven;
+   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = s.ssid[i];
+   for (unsigned i = 0; i < 6; ++i) bssid[i] = s.bssidPref[i];
++  Y700StaRsn y700Profile;   // Y700-WF (WF11): the profile's AKM permission and credential stay with the profile
++  y700Profile.allow = s.y700.allow, y700Profile.pwLen = s.y700.pwLen, y700Profile.rng = s.y700.rng;
++  for (unsigned i = 0; i < sizeof y700Profile.pw; ++i) y700Profile.pw[i] = s.y700.pw[i];
+   renew(s);
+   s.note = note;
+   s.report = report;
+   s.ctx = ctx;
+   if (hadProfile) {
++    s.y700.allow = y700Profile.allow, s.y700.pwLen = y700Profile.pwLen, s.y700.rng = y700Profile.rng;   // Y700-WF (WF11)
++    for (unsigned i = 0; i < sizeof y700Profile.pw; ++i) s.y700.pw[i] = y700Profile.pw[i];
+     s.profileSet = true;
+     s.ssidLength = ssidLength;
+     s.security = security;
+@@ -835,6 +859,7 @@
+     for (unsigned i = 0; i < 6; ++i) s.bssidPref[i] = bssid[i];
+   }
+   for (unsigned i = 0; i < kSsidMax; ++i) ssid[i] = 0;
++  y700c::wipe(y700Profile.pw, sizeof y700Profile.pw);   // Y700-WF (WF11)
+   s.options = options;
+   s.env = env;
+   s.began = nowMs;
+@@ -942,6 +967,7 @@
+       ++s.mgmtOthers;
+       return false;   // a beacon or someone else's: the scan list's
+     }
++    if (a.kind == kDot11AnsAuth && a.toUs && s.y700.sae) return y700SaeRx(s, rx.frame, rx.bytes, nowMs);   // Y700-WF (WF11)
+     if (a.kind == kDot11AnsAuth && a.toUs && a.authSeq == kDot11AuthRespSeq) {
+       ++s.mgmtOurs;
+       if (s.step != kStaAuth || s.authAnswered) return true;
+@@ -967,6 +993,7 @@
+       s.assocAnswer = a;
+       say(s, kStaRepAssocAnswer, a.status, a.aid);
+       if (a.status != kDot11StatusSuccess) {
++        if (y700Comeback(s, rx.frame, rx.bytes, a.status, nowMs)) return true;   // Y700-WF (WF12): status 30: again after its time
+         failCandidate(s, kStaErrAssocRefused, nowMs);
+         return true;
+       }
+@@ -1086,6 +1113,7 @@
+   switch (s.step) {
+   case kStaProfileWait:
+     if (s.profileSet) {
++      s.y700.joinAt = nowMs;   // Y700-WF (WF12): the comeback's deadline counts from here
+       enter(s, kStaChoose, nowMs, s.options.stepMs);
+       break;
+     }
+@@ -1320,7 +1348,9 @@
+       s.tdPhase = 1;
+       if (s.vdevUp && !s.disconnect && (s.options.flags & kStaFlagDeauth) && s.env.frame[kStaFrameDeauth].va) {
+         const StaDma &d = s.env.frame[kStaFrameDeauth];
+-        const uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving);
++        uint32_t length = dot11BuildDeauth(d.va, d.bytes, s.env.ownMac, s.bssid, ++s.seq, kDot11ReasonLeaving);
++        if (length) length = y700Protect(s, d.va, length, d.bytes);   // Y700-WF (WF12): with PMF an access point ignores an unprotected one
++        if (s.y700.own) say(s, kStaRepY700, kY700EvDeauth, length && (d.va[1] & kY700FcProtected) ? 1 : 0);
+         if (length && postFrame(s, kStaFrameDeauth, length, kDot11Deauth)) {
+           s.deauthSent = true;
+           s.teardownWait = nowMs + 150;   // the frame leaves before the station goes down
+@@ -1377,3 +1407,4 @@
+ }
+ 
+ }  // namespace pianowifi
++#include "Y700WifiRsnSta.h"   // Y700-WF (WF11): the WPA3 hooks' bodies
+--- a/PianoWifi/WifiHw.h
++++ b/PianoWifi/WifiHw.h
+@@ -635,7 +635,10 @@
+ // The two flag words of that structure, as this firmware's own host always sends them: the 64-bit channel-information form and
+ // the acknowledgement signal strength in flag1; "work out the next beacon count" and "no address-table indications" in flags2.
+ constexpr uint32_t kWmiCfgFlag1 = (1u << 5) | (1u << 18);
+-constexpr uint32_t kWmiCfgFlags2 = (1u << 9) | (1u << 18);
++// Y700-WF (WF7, docs/wifi-plan.md section 15): and the receive peer metadata's version 2 (bits 5:4), as Linux's ath12k sent it to this
++// firmware on this tablet (the L1 capture's INIT_CMD: 0x40220; reference A: 0x40200).
++constexpr uint32_t kWmiCfgFlags2 = (1u << 9) | (1u << 18) | 2u << 4;
++static_assert(kWmiCfgFlags2 == 0x40220u, "flags2 of the Linux capture");
+ constexpr uint32_t kWmiMaxMemRequests = 32;       // how many the firmware may ask for in its service-ready event
+ constexpr uint32_t kWmiPdevIdSoc = 0;
+ // A station virtual device, and the scan this level runs on it.
+@@ -942,6 +945,7 @@
+ constexpr uint32_t kAssocScanDwellMs = 300;       // the targeted scan's passive dwell on the network's channel
+ constexpr uint32_t kBgScanId = 0xa020;             // level 7's background scan after a fast restart (published)
+ constexpr uint32_t kAssocScanId = 0xa010;          // level 7's own scans: clear of level 6's 0xa000 and 0xa002
++constexpr uint32_t kNameScanId = 0xa030;           // Y700-WF (WF12), reference A 4763145: the menu's scans for a name (WifiNameScan.h), this and the next in turn
+ constexpr uint32_t kAssocFrameBuffers = 4, kAssocFrameBytes = 1024;
+ 
+ // ---- level 7, the join as this chip's own host runs it (WifiSta.h; docs/drivers/wifi.md §13.3) ----
+--- a/PianoWifi/WifiAssocSnapshot.h
++++ b/PianoWifi/WifiAssocSnapshot.h
+@@ -63,6 +63,13 @@
+ int piano_wifi_country(char *alpha2, uint32_t *generation);
+ int piano_wifi_set_country(const char *alpha2);
+ 
++// Y700-WF Y700-WM (WF12): reference A v0.10.3 (4763145).
++// A scan for one network by its name (1 to 32 bytes; a SCAN_REQ naming a network the list does not name): the radio sends
++// probe requests that carry the name and returns 0 once those scans ended and the scan list with their answers is published;
++// EIO when none ran, ENXIO while the radio is not up, ECANCELED when a newer ask, a stop or a join took its place, ETIMEDOUT
++// when the radio did not answer within its own worst case. The name is not logged or kept.
++int piano_wifi_scan_name(const uint8_t *ssid, uint32_t length);
++
+ #ifdef __cplusplus
+ }
+ #endif

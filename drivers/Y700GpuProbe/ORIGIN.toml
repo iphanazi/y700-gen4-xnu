@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task G0: where the pieces of Y700GpuProbe come from. Reference A's files are BSD-2-Clause-Patent (LICENSE), those
+# of its adreno830 folder MIT (LICENSE.MIT), as their SPDX lines say. Nothing is compiled from the reference checkout; the ported parts are copied here, cut down to the read-only path.
+
+[reference_a]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"   # the version the build host pins
+files = [
+  "drivers/soc/gpu/PianoA830/adreno830/A830Regs.h -> Y700GpuProbeHw.h (GCC, GPU_CC, SMMU, GMU, RSCC, CX_MISC offsets and bits)",
+  "drivers/soc/gpu/erhai/ErhaiGpuInputs.h -> Y700GpuProbeHw.h (windows, speed-bin cell), each checked against y700-live.dtb (docs/gpu-plan.md section 4; tools/mkadt.py --gpu)",
+  "drivers/soc/gpu/PianoA830/board/PianoA830Survey.cpp -> Y700GpuProbeRead.cpp (accessor, register lists, gating, SMMU table walk, DRV-2 TCS decoding)",
+  "drivers/soc/gpu/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c (MIT) -> Y700GpuProbeHw.h cmdDbFind, cmdDbArc (Sm8750CmdDbFind, Sm8750CmdDbArc, read in place instead of a snapshot)",
+  "drivers/soc/gpu/PianoA830/adreno830/platform/sm8750/Sm8750SocInfo.c (MIT) -> Y700GpuProbeHw.h smemSocInfo (global_entry, find_item, Sm8750SocInfoRead; readable SMEM pages from Sm8750SocInfo.h)",
+]
+left_out = "the ZAP carve-out read, the GX GDSC read, LLCC, the SMMU route verdict (piano_a830_smmu_routes), every write, vote, SCM call and the bring-up itself"
+
+[reference_a_later]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "e96b233"
+files = ["drivers/soc/gpu/PianoA830/board/PianoA830Survey.cpp survey_gpucc -> Y700GpuProbeHw.h cxOn (CX_CFG_GDSCR POWER_UP_COMPLETE or CX_GDSCR PWR_ON)"]
+
+[ours]
+files = ["Y700GpuProbe.cpp (guards as drivers/Y700Ufs/Y700Ufs.cpp)", "Y700GpuProbeHw.h gpuAllowed (the allowlist)", "Y700GpuProbeRead.cpp (log lines, order)", "tests/probe_test.cpp", "compile.py", "build.sh"]

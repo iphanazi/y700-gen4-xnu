@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task P1: where the pieces of Y700PowerProbe come from. Nothing is compiled from a reference checkout. The ported parts are read-only halves,
+# rewritten for this driver's accessors. The commits are those of the build host's refs-latest/ (2026-12-15).
+
+[reference_a]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "479ada0"
+license = "BSD-2-Clause-Patent (each file's SPDX line)"
+files = [
+  "drivers/common/include/Sm8750Spmi.h -> Y700PowerProbeSpmi.cpp (the lock words' layout and protocol, one transaction a hold, the 1 ms poll and 5 ms drain, retries)",
+  "drivers/soc/power/Sm8750Power/SpmiObserver.h -> Y700PowerProbeHw.h, Y700PowerProbeLogic.h spmiFind (windows, APID map, owner table, command word)",
+  "drivers/soc/power/Sm8750Power/QcomSmem.c -> Y700PowerProbeLogic.h smemPartition, smemHeaderOk, smemFind (no allocation)",
+  "drivers/soc/power/Sm8750Power/QcomSmp2p.c -> Y700PowerProbeLogic.h smp2pIn (the inbound item only)",
+]
+
+[unixnu_native]
+repo = "UniXNU-native"
+commit = "db63836a"
+license = "package/PianoPower: BSD-2-Clause-Patent; the rest of the tree GPL-2.0-or-later, read for register facts only"
+files = ["package/PianoPower/ChargerPmic.h -> Y700PowerProbeSpmi.cpp identify, look (REVID check, which registers)"]
+facts = [
+  "docs/drivers/charging-policy.md section 20.1, 20.2: the PMIH010x blocks' places and TYPE/SUBTYPE, CHGR +0x06 states 3 and 7",
+  "docs/drivers/usb-host.md:146: the Type-C status and mode bits",
+]
+
+[elden]
+repo = "UniXNU_elden"
+commit = "52fa4bf"
+license = "the repository has none; AdspProbe.cpp itself has the line SPDX-License-Identifier: BSD-2-Clause-Patent, the documents have nothing. Hardware facts only, no code"
+facts = [
+  "drivers/EldenPmicGlink/AdspProbe.cpp:210-241: what its survey reads and how it combines the AOSS words",
+  "docs/archive/pre-cleanup-20261111/BASIC-LIVE-20261108.md:36: the values on this tablet (items 30c, QMP 1700, RSC 30800)",
+  "docs/archive/pre-cleanup-20261111/INPUT-PATH-20261110.md: SID 7 is type/subtype 51/56; 0x270b bit 4; 0x2952 and 0x2a52 in 50 mA steps",
+]
+
+[ours_from_this_repository]
+files = [
+  "drivers/Y700UsbHost/{Y700UsbHost.cpp,Y700UsbHostWin.h,build.sh,compile.py} -> guards, read-only window, build, audits (task U3, after task G0)",
+  "drivers/Y700Wifi/Y700WifiBoard.cpp Y700SpmiWords -> Y700PowerProbeSpmi.cpp (the kernel word's layout, kernel/0070)",
+  "drivers/Y700GpuProbe/Y700GpuProbeHw.h cmdDbFind -> Y700PowerProbeLogic.h cmdDbArc (task G0)",
+]
+
+[ours]
+files = ["Y700PowerProbeHw.h (both allowlists)", "Y700PowerProbeLogic.h (verdict, Type-C and charger words, the watch key)", "Y700PowerProbeRead.cpp, the watch, the log lines", "compile.py's audit of the observer half", "tests/power_test.cpp"]
+changed = "a lock waiter gives up after 40 ms instead of taking the word over; after a command that never ends no further one is sent"

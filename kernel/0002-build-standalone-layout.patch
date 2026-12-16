@@ -1,0 +1,13 @@
+diff --git a/tools/build-support/kernel.py b/tools/build-support/kernel.py
+index b7f60ae..da6a8a1 100644
+--- a/tools/build-support/kernel.py
++++ b/tools/build-support/kernel.py
+@@ -197,7 +197,7 @@ def build_kernel(incremental=False):
+                CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers',
+                XNU_DEPLOYMENT_TARGET_FLAGS='-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX',
+                XNU_EXTRA_CFLAGS=cflags, XNU_LD_ARCHIVES=linker,
+-               XNU_KC_SEGADDRS=f'-Wl,-rename_section,__TEXT,__cstring,__TEXT_EXEC,__cstring {layout}')
++               XNU_KC_SEGADDRS='')   # Y700: a kernel that boots on its own, with XNU's default segment layout (no collection)
+     # VERSION is outside the XNU tree, so make cannot track this input itself.
+     (obj / 'DEVELOPMENT_ARM64_BCM2837/version.c').unlink(missing_ok=True)
+     command = ['bash', WORK / 'k27/x12377/build-kernel.sh']

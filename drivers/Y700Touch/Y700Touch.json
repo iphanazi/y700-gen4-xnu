@@ -1,0 +1,43 @@
+{
+  "copyright": "SPDX-License-Identifier: BSD-2-Clause-Patent",
+  "name": "Y700Touch",
+  "bundle": "com.y700.driver.Y700Touch",
+  "version": "1.0.0",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0"
+  },
+  "personalities": {
+    "Y700Touch": {
+      "CFBundleIdentifier": "com.y700.driver.Y700Touch",
+      "IOClass": "Y700Touch",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Y700Touch"
+    },
+    "Y700TouchEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 22868,
+      "IOProbeScore": 3000
+    }
+  },
+  "vtable": {
+    "class": "Y700TouchHID",
+    "base": "IOHIDDevice",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 334,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

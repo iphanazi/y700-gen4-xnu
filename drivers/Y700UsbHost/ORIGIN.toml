@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Task U3 H1: where the pieces of Y700UsbHost come from. Reference A is BSD-2-Clause-Patent (its drivers/soc/usb/host tree, imported unchanged
+# from lenzhang/UniXNU-xiaomipad8pro@3365412, per its ORIGIN.toml). Nothing is compiled from the reference checkout; the ported parts are
+# copied here, cut down to the read-only path.
+# The commit read for this port is e96b233 (a local checkout of reference A, v0.8.2). docs/usb-host-plan.md cites 403128f (the build host's
+# pin); the files below were not compared between the two commits.
+
+[reference_a]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "e96b233"
+files = [
+  "drivers/soc/usb/PianoDwc3/PianoUsbHw.h -> Y700UsbHostHw.h (GCC, TCSR, QSCRATCH offsets and bits)",
+  "drivers/soc/usb/host/PianoUsbHost/UsbHostHw.h -> Y700UsbHostHw.h (DWC3 globals, xHCI capability offsets, QMP v8 layout, DWC_usb31 versions)",
+  "drivers/soc/usb/host/PianoUsbHost/UsbHostSurvey.h -> Y700UsbHostSurvey.h (decodePin, surveyClocks, surveyCore, decodeCaps, capsSane, surveyQmp, qmpModeName, qmpOrientation)",
+]
+left_out = "the xHCI operational/port/extended-capability walk, the PMIC Type-C and repeater decoders, the role policy, every store (host switch, UCSI, SMMU identity)"
+
+[ours_from_this_repository]
+files = [
+  "drivers/Y700GpuProbe/Y700GpuProbeWin.h -> Y700UsbHostWin.h (task G0: the read-only window and the one accessor)",
+  "drivers/Y700GpuProbe/compile.py -> compile.py (task G0: the store, name and mapping audits, unchanged)",
+  "drivers/Y700GpuProbe/Y700GpuProbe.cpp -> Y700UsbHost.cpp (task G0: boot-argument rule, class shape)",
+  "drivers/Y700Usb/Y700Usb.cpp isY700Hardware -> Y700UsbHost.cpp (task K3: the platform guard)",
+  "drivers/Y700Usb/SmmuStream.h planSmmuStream -> Y700UsbHostSurvey.h surveySmmu (task K3: geometry and stream lookup, read only)",
+]
+
+[ours]
+files = ["Y700UsbHostHw.h usbAllowed (the allowlist)", "Y700UsbHostSurvey.h (the four-branch core gate, GUCTL1, needsCoreSoftReset, needsClockGatingOff, surveySmmuBank, smmuRoute)", "Y700UsbHostRead.cpp (log lines, order)", "tests/survey_test.cpp", "build.sh"]

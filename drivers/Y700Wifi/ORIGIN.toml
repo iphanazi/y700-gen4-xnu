@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Where Y700Wifi comes from (task WF, docs/wifi-plan.md). Only our glue, the board facts and the patch are in this repository; the core is
+# read from reference A's checkout on the build host and drivers/Y700Wifi/compile.py stops when its tree is not this one.
+[core]
+repository = "onepluspad-2pro-macos (reference A), build host ~/y700-macos/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"
+path = "drivers/soc/wifi"
+upstream = "UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 package/PianoWifi and package/include/PianoWcnRails.h (refA drivers/soc/wifi/ORIGIN.toml)"
+license = "BSD-2-Clause-Patent AND MIT"
+# sha256 of the lines "<sha256 of file>  ./<path>" of every file, sorted by path bytes (compile.py computes it the same way)
+tree_sha256 = "1acb1c1f4aacb5f7dcf600cd9ffd447d114f83077b65288838545a8046493c2f"
+files = 75
+compiled = ["PianoWifi/PianoWifi.cpp", "WifiFirmware.cpp (replaced by Y700WifiFirmware.cpp: the holders, or the same receiver protocol with our pins)", "PianoWifi/WifiQrtr.c", "PianoWifi/WifiProfileFile.c", "../gpu/PianoA830/adreno830/platform/sm8750/Sm8750AossQmp.c (MIT, unchanged: the AOSS mailbox for the wlan_pdc messages)"]
+changed = "core.patch (PianoWifi/PianoWifi.cpp, every hunk marked Y700-WF; compile.py HUNKS counts them): the level from y700-wifi (glue, cap 8), the allow-listed tunables (y700-wifi-net, y700-wifi-en0, y700-wifi-phy), stage 1 stores nothing (hwWrite, spmiWr, rpmhSend refuse below level 2), no apps-SMMU or BAR0 write below level 4, the SMMU bypass bank under the kernel apps-SMMU word, the two elden hooks around the rails, the ladder started by start() (stages 1-3, or 4-8 with the holders) or by a complete upload (setProperties, once), no radio stop at sleep or shutdown"
+wf11 = "core.patch also patches PianoWifi/WifiSta.h (WF11, 10 hunks marked Y700-WF: the WPA3 hooks) and PianoWifi.cpp's level-8 glue for the kernel's AKM 6/8 handshake; the new headers Y700WifiCrypto.h, Y700WifiSae.h, Y700WifiRsn.h, Y700WifiRsnSta.h are own code written from IEEE 802.11-2020 (12.4 SAE, 12.7 the handshakes) and FIPS 180/197, RFC 2104/4493/3394/5869/8018 (vectors: 802.11-2020 Annex J.10 as hostap's common_module_tests.c quotes them, used as test data only). Nothing in these four is taken from UniXNU_elden (no license); its Net17 guess that WPA3_SAE is upper auth 0x1000 agrees with Darwin 27.0's IO80211 apple80211_authtype_uppertoStr, which is where ours comes from"
+wf12 = "reference A v0.10.3 (onepluspad-2pro-macos, commit 4763145, #188, BSD-2-Clause-Patent): WifiNameScan.h (drivers/Y700Wifi, its file with one line of ours) and, in core.patch, its hunks of PianoWifi.cpp, WifiSta.h (planDirected), WifiHw.h and WifiAssocSnapshot.h: the menu's scan for a hidden network's name, with our time limits. core.patch also: WifiDp.h delivers an A-MSDU's frames, WifiSta.h and PianoWifi.cpp protect and open robust management frames and wait out status 30. Own code, from IEEE 802.11-2020 and Linux's behaviour (ath12k, mac80211, named where it is followed; nothing copied): Y700WifiMfp.h, Y700WifiDhcpSeen.h"
+not_used = "PianoWifiEthernet (compiled with these objects by WM's drivers/Y700WifiNet), board-header.py (compile.py writes the same macros from data/y700-wifi-board.toml)"
+
+[hooks]
+repository = "tb322fc-unixnu-macos (5aaee9, the same tablet), build host ~/y700-macos/tb322fc-unixnu-macos"
+commit = "8341b1c"
+introduced = "27317b6 Stage 3B Phase 1: TB322FC Battery/ADSP, WCN7861 Wi-Fi, and DWC3/xHCI USB Host"
+ported = [
+  "package/Tb322fcWifi/Tb322fcWifiBoard.cpp tb322fc_wifi_send_wlan_pdc_qmp -> Y700WifiBoard.cpp y700_wifi_before_rails (the four messages unchanged; y700-wifi-pdc=0 skips them)",
+  "package/Tb322fcWifi/Tb322fcWifiBoard.cpp tb322fc_wifi_set_host_sol_low -> Y700WifiBoard.cpp y700_wifi_after_power (opt-in y700-wifi-sol=1) and Y700WifiLevel.h y700HostSol*",
+  "scripts/build-tb322fc-wifi.py patch_piano_wifi (where the two hooks are called) -> core.patch hunks 'y700_wifi_before_rails' and 'y700_wifi_after_power'",
+]
+not_ported = "Tb322fcWifiFirmware.cpp and Tb322fcWifiNet.cpp (stage 4 and the macOS side, later); the static-archive startup worker (we are a native kext of the collection)"
+
+[board]
+file = "data/y700-wifi-board.toml"
+source = "the tablet's live device tree (build host inputs/y700-live.dtb, Linux 7.3.4-edge-sm8750; not in the repository)"
+
+[design]
+ladder = "UniXNU-native (UniXNU-xiaomipad8pro) 2438556c docs/drivers/wifi.md sections 6 and 8 (levels 1-8 and their tablet runs on piano)"
+elden = "UniXNU_elden a0a8e6a docs/WIFI-STATUS.md, WLAN-POWER-NATIVE.md, WCN-SHARED-POWER.md (the same tablet, its own stack)"
+
+# Facts from a source without a licence. No code of it is here: an experiment that held some was deleted and
+# three always-on places were written again on 2026-12-16.
+[elden_facts]
+repository = "UniXNU_elden (zenkernelsam), commits a0a8e6a and 52fa4bf, drivers/EldenWifi/portable/station and docs"
+license = "none: neither the repository nor these files name one"
+facts = [
+  "the transmit bank's value 0x204 (WifiDp.h kDpBankStationY700, from reference A's names of the bits)",
+  "transmit cookies start at 1 (WifiDp.h kDpTxCookieBase: one term in reference A's line)",
+  "the form of the link descriptors' cookies, (i / 32 + 0x400) << 9 | i % 32 (WifiDp.h y700LinkCookie; y700LinkIndex, its inverse, is ours)",
+  "no transmit in the first 350 ms after the station is up (PianoWifi.cpp kY700TxSettleMs)",
+]
+also_in_linux = "the idle link ring before the data rings (y700BlockAt) and flags2 0x40220 (WifiHw.h kWmiCfgFlags2) are in UniXNU_elden or near it too, but are taken from the capture of Linux's ath12k on this tablet (tools/linux-capture)"

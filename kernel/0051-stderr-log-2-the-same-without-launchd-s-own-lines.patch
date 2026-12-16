@@ -1,0 +1,31 @@
+From 76f44f9ff86739f7f8f39f1b8a420ae875c45959 Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Sat, 12 Dec 2026 10:50:28 +0800
+Subject: [PATCH] stderr-log=2: the same without launchd's own lines
+
+launchd writes each of its messages to the console log and to stderr, so with stderr-log=1 its lines fill the kernel's log
+twice and push out what other processes wrote.
+---
+ bsd/kern/sys_generic.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/bsd/kern/sys_generic.c b/bsd/kern/sys_generic.c
+index 062b34d..9862932 100644
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -708,9 +708,10 @@ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *re
+ 		if (stderr_log < 0) {
+ 			int v = 0;
+ 			PE_parse_boot_argn("stderr-log", &v, sizeof(v));
+-			stderr_log = v ? 1 : 0;
++			stderr_log = v == 2 ? 2 : v ? 1 : 0;
+ 		}
+-		if (stderr_log && (uap->fd == 1 || uap->fd == 2) && uap->nbyte) {
++		/* stderr-log=2 leaves out launchd (pid 1): it puts the same lines into the console log itself */
++		if (stderr_log && !(stderr_log == 2 && proc_getpid(p) == 1) && (uap->fd == 1 || uap->fd == 2) && uap->nbyte) {
+ 			/* line by line, up to 8 KiB of a write (os_log's `log show` writes kilobytes at once), at most 200 bytes a line */
+ 			char buf[201];
+ 			size_t total = uap->nbyte < 8192 ? (size_t)uap->nbyte : 8192, done = 0, used = 0;
+-- 
+2.43.0
+

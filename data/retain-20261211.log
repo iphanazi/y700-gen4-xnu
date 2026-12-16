@@ -1,0 +1,7 @@
+=== Y700 RUNNER v1 ===
+log area 0x0
+second boot: reading the retained area at 0xafff00000
+header kept. beat 0 limit 0 pattern words wrong 162302 bits 340620 of 261120
+watchdog status/set/control/ping 0x0 0x0 0x0 0x0 
+save retained.bin 0x0
+collected

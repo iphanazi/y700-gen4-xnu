@@ -1,0 +1,112 @@
+y700-gen4-xnu: macOS on the Lenovo Legion Y700 (4th generation), model TB322FC
+Copyright (c) 2026, the y700-gen4-xnu contributors
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+This project is not affiliated with Apple, Lenovo or Qualcomm. It contains no Apple files, no vendor firmware and no compiled code, and none may be
+distributed with it.
+
+Licences in this repository
+  our own code, and the sources 1 to 5 below   BSD-2-Clause-Patent (LICENSE; parts of drivers/Y700Ufs also BSD-2-Clause)
+  kernel/*.patch (changes to Apple's XNU)      APSL-2.0, but kernel/0002 (BSD-2-Clause-Patent)
+  parts from the Adreno830 driver              MIT (drivers/Y700A830, Y700GpuProbe, Y700PowerProbe: LICENSE.MIT)
+  tools/desktop/packed_ramdisk.py              GPL-2.0-or-later. tools/desktop/build.py (BSD-2-Clause-Patent) imports it when it makes a data
+                                               seed on your computer; nothing of it goes into a kernel or a volume
+A line "SPDX-License-Identifier" in a file, a file NAME.license beside it, or REUSE.toml says which licence a file is under. LICENSES/ has the texts.
+The LICENSE files in the driver folders keep the notices of everybody whose code is in that folder. Each ORIGIN.toml says what was taken from where,
+file by file, and what was changed.
+
+Some sources below have no licence file for their whole repository. From those we used only files that carry a licence line of their own, or
+facts. "Holder" is then the author as the repository names them.
+
+------------------------------------------------------------------------------------------------------------------------------------------------
+1. onepluspad-2pro-macos ("reference A" in comments)
+   https://github.com/yzddmr6/onepluspad-2pro-macos
+   Holder    yzddMr6 and contributors
+   Licence   BSD-2-Clause-Patent (LICENSE, NOTICE); XNU patches APSL-2.0; the folder adreno830 MIT; image/packed_ramdisk.py GPL-2.0-or-later
+   Commits   403128f (2026-12-10), the base; also 2dc0253 (2026-12-10), e96b233 (2026-12-12), f083cd2 (2026-12-14), 479ada0 (2026-12-15)
+   Ours      drivers/Y700Usb, Y700UsbHost, Y700UsbHostH2, Y700UsbOtg, Y700Services, Y700Touch, Y700Ufs, Y700CpuPerf, Y700GpuProbe, Y700PowerProbe,
+             Y700A830, Y700Wifi, Y700WifiNet (patches), Desktop; drivers/NativeGopDisplay.patch; kernel/*.patch (context); loader/fastboot*;
+             tools/desktop/{apfs_macos,apple_trust,assemble_root,build_volumes,packed_ramdisk,seed_settings}.py, data-template.sh, system-*.{sh,toml} and
+             bringup/ there; tools/write_root.py; tools/gpu-userland/{build,link,turnip}.py; tools/wifi/y700-wifi-firmware.c; parts of tools/mkadt.py,
+             mkcollection.py, y700-memory.py; tests/ncm_host.cpp, tests/wifi_dp_host.cpp, drivers/Y700UsbHostH2/tests/h2_test.cpp
+   The build also reads its sources, its kernel patches and its tools from a checkout of 403128f; they are not in this repository.
+
+2. UniXNU-xiaomipad8pro ("UniXNU-native" in comments)
+   https://github.com/lenzhang/UniXNU-xiaomipad8pro
+   Holder    Leo Zhang
+   Licence   BSD-2-Clause-Patent at the commits used. README.md of those commits: "Code here is BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang,
+             unless a package's LICENSE, a file's SPDX header or an UPSTREAM file says otherwise". The repository moved to GPL-2.0-or-later
+             with commit 22b95e28 (written 2026-12-01, committed 2026-12-07)
+   Commits   2438556 (2026-11-18), 3365412 (2026-11-26, through reference A), 5ba8df86 (2026-11-29). From db63836a (2026-12-07), after the move,
+             only package/PianoPower, which stayed BSD-2-Clause-Patent, and register facts
+   Ours      drivers/NativeSoftMetal; drivers/Y700Touch (GeniSpi, TouchHid, TouchGesture, TouchRotation); drivers/Y700CpuPerf; drivers/Y700Ufs/Y700CpuClock.*;
+             drivers/Y700PowerProbe (the charger's identification); the core under drivers/Y700A830, Y700Wifi, Y700Usb* (through reference A);
+             tools/usb-log.sh, usb-type.sh, input-forward.py (opening the serial port); tools/wifi/userland.patch, userland.toml; parts of
+             tools/build-drivers.sh (the Metal plug-in), tools/desktop/wallpaper.py
+
+3. tb322fc-unixnu-macos (the same tablet)
+   https://github.com/5aaee9/tb322fc-unixnu-macos
+   Holder    5aaee9 (Indexyz)
+   Licence   no licence file for the repository; BSD-2-Clause-Patent by the SPDX line of each file used
+   Commit    8341b1c (2026-12-07)
+   Ours      about half of drivers/Y700A830/Y700A830Board.cpp, Y700GpuInputs.h, Y700A830.cpp; the NT36536 firmware upload in drivers/Y700Touch; two
+             helpers and the probe's shape in drivers/Y700Ufs; the board hooks in drivers/Y700Wifi/Y700WifiBoard.cpp; the boot image layout in
+             tools/fastboot-image.py
+
+4. UNIXNU_elden ("TAY" in comments; the same tablet)
+   https://github.com/TAY0123/UNIXNU_elden
+   Holder    TAY0123
+   Licence   no licence file for the repository; BSD-2-Clause-Patent by the SPDX line of the one file adapted, EldenNovatekSpi4.c
+   Commit    fdd0265 (2026-11-13)
+   Ours      the edge latch of GPIO 162 in drivers/Y700Touch/Y700TouchHw.h. Facts and ideas only: USB numbers and addresses in drivers/Y700Usb,
+             touch report format, kernel/0060, what this tablet's bootloader accepts. kernel/0040, kernel/0041 and drivers/Y700Usb/Y700PmicReset.h
+             do the same as pieces of that project and were written again from a description (2026-12-16)
+
+5. macOS-DroidVM and UniXNU-droidvm
+   https://github.com/Droid-VM/macOS-DroidVM
+   Holder    the macOS-DroidVM contributors; NativeVirtioBlock: ArmVirtPlatform contributors
+   Licence   BSD-2-Clause-Patent by the LICENSE of the folder or the SPDX line of the file; no licence file for the repository at these commits
+   Commits   854aac2 (through reference A's builder), 11ac316b and 0855e2a (through UniXNU-xiaomipad8pro)
+   Ours      drivers/Desktop/NativeVirtioBlock.cpp, NativeVirtioPci.h and its descriptor; parts of drivers/Y700Ufs/Y700RoBlock.cpp and the virtio files; the
+             ancestors of NativeGopDisplay, NativeSoftMetal, the touch and keyboard HID devices and Y700NullEthernet
+   One point is less certain: the overlay's NativeVirtioBlock.patch and .json have no notice of their own. The project's owner has declared it his own
+   work and licensed what derives from it (NOTICE.md of UniXNU-xiaomipad8pro, 2026-12-01).
+
+6. UniXNU and its family
+   https://github.com/UniXNU
+   Holder    UniXNU contributors; SoftwareAES: ArmVirtPlatform contributors; AppleKeyStoreState: NativeKeyStoreEvents contributors;
+             NativeGeniSpi contributors; DarwinBoot contributors; NativeUfs/ShengUfs: blu-sharky
+   Licence   BSD-2-Clause-Patent; NativeUfs BSD-2-Clause
+   Commits   SoftwareAES e060206f, AppleKeyStoreState 58e5461e, DarwinBoot 8544957e, UniXNU b5399b56 (NativeGeniSpi), as the sources 1 and 2 name them
+   Ours      drivers/Y700Services/{Y700SoftwareAES,Y700KeyStore,Y700SepStandIn}.cpp, OriginalAESABI.h; drivers/Y700Touch/GeniSpi.*; the entry code enter() in
+             loader/xnu.h and loader/fastboot.c; drivers/Y700Ufs; tools/desktop/packed_ramdisk.py (GPL-2.0-or-later, its .license file)
+
+7. Adreno830 (NativeAdreno)
+   https://github.com/Shad0w23333/Adreno830, commit 1a132105, through the sources 1 and 2; with AdrenoPM4 and ArmSmmu4K
+   Holder    NativeAdreno contributors
+   Licence   MIT
+   Ours      drivers/Y700A830/core.patch and mkpatch.py (changes to it); parts of drivers/Y700GpuProbe/Y700GpuProbeHw.h and
+             drivers/Y700PowerProbe/Y700PowerProbeLogic.h. The driver itself is read from reference A's checkout
+
+8. XNU
+   https://github.com/apple-oss-distributions/xnu, xnu-12377.121.6, commit ac9718fb1af618d5ce8678d0dc6e8a58f252216f
+   Holder    Apple Inc. and others, as its files say
+   Licence   Apple Public Source License 2.0 (LICENSES/APSL-2.0.txt)
+   Ours      kernel/*.patch, modified by the y700-gen4-xnu contributors between 2026-12-11 and 2026-12-16; each patch's .license file has the date and the
+             files. The kernel source itself is not in this repository
+
+9. UniXNU_elden (the same tablet)
+   https://github.com/zenkernelsam/UniXNU_elden, commits a0a8e6a (2026-12-03) and 52fa4bf (2026-12-15)
+   Holder    zenkernelsam
+   Licence   none for the repository
+   Ours      facts only, no code: from its documents and from drivers/EldenPmicGlink/AdspProbe.cpp for drivers/Y700PowerProbe and Y700UsbOtg; from its
+             documents and drivers/EldenWifi/portable/station for drivers/Y700Wifi: the transmit bank's value, transmit cookies that start at 1, the
+             form of the link descriptors' cookies, a wait of 350 ms before the first frame. Each is a number or an order, named where it is used,
+             in our own code or in reference A's
+
+10. Linux
+   The drivers of the Linux kernel (GPL-2.0) were read for register facts and the order of steps: ath12k, dwc3, the Qualcomm PMIC and SPMI drivers. No code was
+   copied. tools/linux-capture/ath12k-btf-layouts.json lists offsets of fields in ath12k's structures, read from the type data of the kernel on the
+   tablet.
+
+Published test vectors in tests/wifi_sae_host.cpp and tests/wifinet.sh are those of IEEE 802.11-2020 Annex J and of the RFCs the files name.

@@ -1,0 +1,44 @@
+From c2d2cbc8962aee43de07bd88465cc1be14cb3716 Mon Sep 17 00:00:00 2001
+From: y700 <y700@local.invalid>
+Date: Wed, 16 Dec 2026 01:52:23 +0100
+Subject: [PATCH 40/41] vm: lock fault ranges by the aligned fault granule
+
+vm_map_lookup_object_and_lock_entry() truncates the faulting address with
+the smaller of the map's page mask and the kernel's. The range it then
+locks was still a full map page long. With 16 KiB user maps on a 4 KiB
+kernel the start is only 4 KiB aligned, so that range can run past the end
+of the entry into whatever follows, for example a guard region. The lock
+then fails or takes a neighbouring entry.
+
+End the range one fault granule after the aligned address, using the mask
+that did the alignment. When the map's page is not larger than the
+kernel's, the granule is the map page and nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ osfmk/vm/vm_fault.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/osfmk/vm/vm_fault.c b/osfmk/vm/vm_fault.c
+index 79f983b..6226ddf 100644
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -4601,8 +4601,14 @@ vm_map_lookup_object_and_lock_entry(
+ 		ctx = vml_ctx_for_vaddr;
+ 	} else {
+ 		vm_map_t tmp_map = original_map;
++		/*
++		 * vaddr is aligned to the fault granule, which is smaller than
++		 * the map's page when a 16K map faults on a 4K kernel. Lock just
++		 * that granule: a whole map page from here could reach past the
++		 * end of the entry.
++		 */
+ 		kr = vm_map_range_sh_lock(ctx, &tmp_map, vaddr,
+-		    vaddr + VM_MAP_PAGE_SIZE(tmp_map), flags);
++		    vaddr + fault_page_mask + 1, flags);
+ 		if (kr != KERN_SUCCESS) {
+ 			return kr;
+ 		}
+-- 
+2.54.0 (Apple Git-157)
+

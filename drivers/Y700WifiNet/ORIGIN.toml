@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Where Y700WifiNet comes from (task WM, docs/wifi-macos.md): the macOS side of the Wi-Fi path, above WF's Y700Wifi core. Only the
+# descriptor, the patch and the build are in this repository; the sources are read from reference A's checkout on the build host,
+# and drivers/Y700WifiNet/compile.py stops when that tree is not this one.
+[net]
+repository = "onepluspad-2pro-macos (reference A), build host ~/y700-macos/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"
+path = "drivers/soc/wifi"
+upstream = "UniXNU-xiaomipad8pro 3365412ecd7bfe63fd7a7c83e309a25c8bec6119 package/PianoWifi (refA drivers/soc/wifi/ORIGIN.toml)"
+license = "BSD-2-Clause-Patent"
+# The same tree digest as drivers/Y700Wifi/ORIGIN.toml (WF): both kexts are built from one copy of the core, so the boundary
+# (PianoWifiNet.h, WifiProfile.h, piano_wifi_net_*) is the same on both sides.
+tree_sha256 = "1acb1c1f4aacb5f7dcf600cd9ffd447d114f83077b65288838545a8046493c2f"
+compiled = ["PianoWifi/PianoWifiEthernet.cpp (includes PianoWifi80211.h, WifiApple80211.h, PianoWifi80211Uc.h, PianoWifiUcTransport.h, WifiUserControl.h, WifiAssocSnapshot.h, PianoWifiNet.h, WifiProfile.h, unchanged)"]
+changed = "net.patch (3 hunks marked Y700-WM): PianoWifi/PianoWifiEthernet.cpp, every boot argument through y700net::arg (piano-wifi* read as y700-wifi*; y700-wifi-net=2 gives reference A's desktop defaults apple80211=1, sheng=0x7b), and a probe() that declines without y700-wifi-net; PianoWifi/PianoWifi80211.h (WM3), kAttachTicks 900 -> 3000: the BSD interface waited for 600 s, not 180 s (configd names it at its ~240 s quiet time-out on the desk image). The sha256 below is reference A's file; compile.py checks the patched header against it with that one line put back"
+wf11 = "net.patch also patches PianoWifi/WifiApple80211.h (WF11, 3 hunks marked Y700-WM): card capabilities 52 (MFP) and 75 (SAE / the passphrase with the PMK beside it), the ASSOCIATE parser for SHA256_PSK 0x400, WPA3_SAE 0x1000, FT_SAE 0x2000 (the profile's reserved byte: 1 PSK-SHA256, 2 SAE) and a WPA2 request's PMK at record 0x1dc. Read from Darwin 27.0's IO80211.framework (Apple80211Associate2, __getMFPCaps, Apple80211IsAuthSelAllowed, apple80211_authtype_uppertoStr, _rsnAuthSelectorPriorityMap) on the Mac with dyld_info; compile.py pins the patched header (APPLE_SHA)"
+wf12 = "net.patch also takes reference A v0.10.3's hunks (commit 4763145, #188) of PianoWifi80211.h, WifiApple80211.h and WifiAssocSnapshot.h: a SCAN_REQ that names a network the list does not name has the core probe for it before the answer. compile.py pins the three patched headers whole"
+descriptor = "drivers/soc/wifi/PianoWifiEthernet.json (sha256 c48944bc5f221c7b69a4c4e3dadcc421f24a041dd5148118ec73f333640fc429) -> Y700WifiNet.json: name and bundle com.y700.driver.Y700WifiNet, no library com.unixnu.driver.PianoWifi; personalities, classes and the vtable check unchanged"
+one_kext = "compile.py merges WF's out/y700-wifi/Y700Wifi objects (unchanged) and Y700Wifi.json's libraries and personality into Y700WifiNet: tests/collection.py refuses direct calls between two of our kexts (the collection keeps no symbol table for them), which reference A's two-kext split needs"
+sha256 = { "PianoWifi/PianoWifiEthernet.cpp" = "b9cc07e5df4e721cb467e50b46ab25b8ceff09eed094c6033fe0b21f1562b03a", "PianoWifi/PianoWifi80211.h" = "53fb2ab0f2d2a1debb508775c1598d1a9529b16fb4bd00ae783ddf3f428c6767", "PianoWifi/WifiApple80211.h" = "2ecd8c02602c96df8427bc12c1fdd6479de1f29cc4a47c703eb2b9bfcb0b9b43" }
+
+[userland]
+# Built on the Mac by tools/wifi/userland.py from copies fetched over ssh, each pinned by sha256 in tools/wifi/userland.toml.
+# Reference A builds them from UniXNU-xiaomipad8pro 3365412 (pins/wifi.lock.toml), which is not on the build host; the nearest
+# checkout there is 5ba8df86d8957842d5f6e7a26b22b492b1e2746e (build host out/m0-erhai-full/gpu-source, an export of
+# lenzhang/UniXNU-xiaomipad8pro, reference A's GPU pin). Its supplicant, join helper and controls already speak 3365412's kernel
+# contract (PIANO_WIFI_8021X_PROFILE, machdep.piano_wifi_join_current); they are compiled against reference A's own
+# PianoWifiNet.h and WifiProfile.h (= our core's), not 5ba8df8's.
+repository = "UniXNU-xiaomipad8pro 5ba8df86d8957842d5f6e7a26b22b492b1e2746e (https://github.com/lenzhang/UniXNU-xiaomipad8pro)"
+paths = ["tooling/native/piano-wifi-supplicant", "tooling/native/piano-wifi-join", "tooling/native/piano-wifi-controls", "tooling/native/piano-wifi-port.c", "tooling/userland/piano-airportd-kick"]
+license = "BSD-2-Clause-Patent"
+changed = "tools/wifi/userland.patch (Y700-WM): join helper and controls find the Wi-Fi interface's BSD name from PianoWifi80211 (reference A userland/wifi-services/Interface.h and erhai-interface.patch) instead of en0; piano-airportd-kick asks tools/wifi/y700-wifi-ifname instead of printing ioreg's objects (the scan list) through fd 1"
+interface_h = "onepluspad-2pro-macos@403128f:userland/wifi-services/Interface.h (copyWifiBSDName), added by userland.patch and used by tools/wifi/y700-wifi-ifname.c"
+firmware = "not taken: reference A's userland/wifi-services/firmware.c uploads into WifiFirmware.cpp, which WF replaced with Y700WifiFirmware.cpp (the firmware embedded in eight holder kexts, no upload)"

@@ -1,0 +1,222 @@
+{
+  "description": "Path 2 (minimal WindowServer shortcut) manifest for macOS 27.3 (26C5035r) BaseSystem",
+  "keep_daemons": [
+    "com.apple.WindowServer",
+    "com.apple.InstallerProgress",
+    "com.apple.MobileFileIntegrity",
+    "com.apple.logd",
+    "com.apple.notifyd",
+    "com.apple.cfprefsd.xpc.daemon",
+    "com.apple.sandboxd",
+    "com.apple.securityd",
+    "com.apple.trustd",
+    "com.apple.configd",
+    "com.apple.opendirectoryd",
+    "com.apple.diskarbitrationd",
+    "com.apple.filesystems.fskitd",
+    "com.apple.hidd",
+    "com.apple.displaypolicyd",
+    "com.apple.iomfb_bics_daemon",
+    "com.apple.coreservicesd",
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.iconservices.iconservicesd",
+    "com.apple.mobile.usermanagerd",
+    "com.apple.containermanagerd.system",
+    "com.apple.distnoted.xpc.daemon",
+    "com.apple.fseventsd",
+    "com.apple.syslogd"
+  ],
+  "disabled_daemons": [
+    "com.apple.recoveryosd",
+    "com.apple.kernelmanagerd",
+    "com.apple.kcgend",
+    "com.apple.mobile.softwareupdated",
+    "com.apple.bluetoothd",
+    "com.apple.wifiFirmwareLoader",
+    "com.apple.airportd",
+    "com.apple.wifi.WiFiAgent",
+    "com.apple.apsd",
+    "com.apple.icloud.findmydeviced",
+    "com.apple.xartstorageremoted",
+    "com.apple.dfrRecoveryd",
+    "com.apple.smbd",
+    "com.apple.sntpd",
+    "com.apple.timed",
+    "com.apple.postupgraded",
+    "com.apple.installandsetup.migration_mode_switcher",
+    "com.apple.DumpPanicRecoveryOS",
+    "com.apple.lightsoutmanagementRecoveryOSd",
+    "com.apple.corebrightnessbasesysd",
+    "com.apple.AppleQEMUGuestAgent",
+    "com.apple.bootinstalld",
+    "com.apple.devicerecoveryd",
+    "com.apple.recoverylogd",
+    "com.apple.automation.trampoline",
+    "com.apple.AppleCredentialManagerDaemon",
+    "com.apple.security.cryptexd",
+    "com.apple.remoted",
+    "com.apple.powerd"
+  ],
+  "keep_launchd_plists": [
+    "com.apple.WindowServer.plist",
+    "com.apple.InstallerProgress.plist",
+    "com.apple.MobileFileIntegrity.plist",
+    "com.apple.logd.plist",
+    "com.apple.logd_helper.plist",
+    "com.apple.notifyd.plist",
+    "com.apple.cfprefsd.xpc.daemon.plist",
+    "com.apple.sandboxd.plist",
+    "com.apple.securityd.plist",
+    "com.apple.securityd.system.plist",
+    "com.apple.trustd.plist",
+    "com.apple.trustdFileHelper.plist",
+    "com.apple.TrustEvaluationAgent.system.plist",
+    "com.apple.taskgated.plist",
+    "com.apple.secinitd.plist",
+    "com.apple.configd.plist",
+    "com.apple.opendirectorydInstaller.plist",
+    "com.apple.diskarbitrationd.plist",
+    "com.apple.filesystems.fskitd.plist",
+    "com.apple.fskit.fskit_helper.plist",
+    "com.apple.hidd.darwinos.plist",
+    "com.apple.hidd.plist",
+    "com.apple.displaypolicyd.plist",
+    "com.apple.iomfb_bics_daemon.plist",
+    "com.apple.coreservicesd.plist",
+    "com.apple.coreservices.launchservicesd.plist",
+    "com.apple.lsd.plist",
+    "com.apple.iconservices.iconservicesd.plist",
+    "com.apple.iconservices.iconservicesagent.plist",
+    "com.apple.mobile.usermanagerd.plist",
+    "com.apple.containermanagerd.system.plist",
+    "com.apple.distnoted.xpc.daemon.plist",
+    "com.apple.fseventsd.plist",
+    "com.apple.syslogd.plist",
+    "com.apple.bsd.dirhelper.plist",
+    "com.apple.pboard.plist",
+    "com.apple.runningboardd.plist",
+    "com.apple.systemstatusd.plist",
+    "com.apple.fontmover.plist",
+    "com.apple.cvmsServ.plist",
+    "com.apple.tccd.system.plist",
+    "com.apple.UserEventAgent-System.plist",
+    "com.apple.xpc.roleaccountd.plist",
+    "com.apple.jetsamproperties.Mac.plist"
+  ],
+  "ui_apps": {
+    "hello": {
+      "extra_keep_plists": [],
+      "drop_keep_plists": [
+        "com.apple.InstallerProgress.plist"
+      ],
+      "extra_disabled_daemons": [
+        "com.apple.InstallerProgress"
+      ],
+      "inject_plist_name": "com.y700.hello.plist",
+      "inject_plist": {
+        "Label": "com.y700.hello",
+        "ProgramArguments": [
+          "/usr/local/bin/y700hello"
+        ],
+        "RunAtLoad": true,
+        "ProcessType": "App",
+        "KeepAlive": {
+          "SuccessfulExit": false
+        },
+        "ThrottleInterval": 10
+      }
+    },
+    "langchooser": {
+      "extra_keep_plists": [],
+      "drop_keep_plists": [
+        "com.apple.InstallerProgress.plist"
+      ],
+      "extra_disabled_daemons": [
+        "com.apple.InstallerProgress"
+      ],
+      "inject_plist_name": "com.y700.langchooser.plist",
+      "inject_plist": {
+        "Label": "com.y700.langchooser",
+        "ProgramArguments": [
+          "/System/Library/CoreServices/Language Chooser.app/Contents/MacOS/Language Chooser"
+        ],
+        "RunAtLoad": true,
+        "ProcessType": "App",
+        "KeepAlive": {
+          "SuccessfulExit": false
+        },
+        "ThrottleInterval": 10
+      },
+      "seed_preferences": {
+        "System/Library/Templates/Data/Library/Preferences/com.apple.universalaccess.plist": {
+          "reduceTransparency": true
+        },
+        "System/Library/Templates/Data/private/var/root/Library/Preferences/com.apple.universalaccess.plist": {
+          "reduceTransparency": true
+        }
+      }
+    },
+    "progress": {
+      "extra_keep_plists": [],
+      "inject_plist_name": "com.y700.launchprogresswindow.plist",
+      "inject_plist": {
+        "Label": "com.y700.launchprogresswindow",
+        "ProgramArguments": [
+          "/System/Installation/CDIS/launchprogresswindow"
+        ],
+        "RunAtLoad": true,
+        "KeepAlive": {
+          "SuccessfulExit": false
+        },
+        "ThrottleInterval": 10
+      }
+    },
+    "bootpicker": {
+      "extra_keep_plists": [
+        "com.apple.startupdiskhelper.plist"
+      ],
+      "inject_plist_name": "com.y700.bootpicker.plist",
+      "inject_plist": {
+        "Label": "com.y700.bootpicker",
+        "ProgramArguments": [
+          "/System/Installation/CDIS/Boot Picker.app/Contents/MacOS/Boot Picker"
+        ],
+        "RunAtLoad": true,
+        "KeepAlive": {
+          "SuccessfulExit": false
+        },
+        "ProcessType": "App",
+        "ThrottleInterval": 10
+      }
+    },
+    "recoveryosd": {
+      "extra_keep_plists": [
+        "com.apple.recoveryosd.plist",
+        "com.apple.installer.instlogd.plist",
+        "com.apple.startupdiskhelper.plist"
+      ]
+    }
+  },
+  "remove_binaries": [
+    "usr/sbin/asr",
+    "System/Installation/CDIS/obliterationKickStarter",
+    "usr/libexec/mobile_obliterator"
+  ],
+  "prune_paths": [
+    "System/Library/Extensions",
+    "System/Library/Isp",
+    "System/Library/DriverExtensions",
+    "System/Library/Audio",
+    "Install macOS 27 Golden Gate Beta.app",
+    "System/Library/LinguisticData",
+    "System/Library/ScreenReader",
+    "System/Library/dyld/dyld_shared_cache_arm64e.map"
+  ],
+  "dslocal_default_path": "System/Library/Templates/Data/private/var/db/dslocal/nodes/Default",
+  "dslocal_expect_files": 303,
+  "dslocal_expect_dirs": 5,
+  "dslocal_expect_mode": "0600",
+  "min_max_size_mb": 1800,
+  "mount_wrapper": "#!/bin/sh\n# Y700 minimal BaseSystem shortcut: skip mount -P 1/2 (apfs_boot_util iSC lookup)\n# on a bare single-partition rd=md0 RAM disk; forward all other mount calls.\ncase \"$1\" in\n  -P) exit 0 ;;\nesac\nexec /sbin/mount.real \"$@\"\n",
+  "minimal_data_script": "#!/bin/sh\n# Y700 minimal BaseSystem shortcut for restore-datapartition (rc.temporaryDataVolume.sh).\n# Mounts writable tmpfs at /System/Volumes/Data, copies Templates/Data (including\n# /Library/GPUBundles/NativeSoftMetal.bundle and launchd disabled.plist), and skips\n# bs-data-tasks / prebootensurer which probe physical Data/Preboot APFS disks.\necho \"y700-min rc.temporaryDataVolume -- Arguments:[$@]\"\nDATA_MB=512\nif DATA_ARG=$(/usr/sbin/sysctl -n kern.bootargs 2>/dev/null | /usr/bin/grep -o 'bs_data_size=[0-9]\\+'); then\n  eval \"$DATA_ARG\"\n  DATA_MB=$bs_data_size\nfi\nset -ex\n/sbin/umount -f -v -A -t tmpfs || true\n/sbin/mount_tmpfs -s $(($DATA_MB * 1024 * 1024)) /System/Volumes/Data\n/usr/bin/ditto /System/Library/Templates/Data /System/Volumes/Data/\n/bin/mkdir -p /var/log/dm /var/tmp/RecoveryTemp /var/tmp/InstallerCookies /var/root/Library/Keychains /var/root/Library/Containers\n/bin/mkdir -p -m 1777 /var/db/mds /private/tmp\n/sbin/mount_tmpfs -s $((32 * 1024 * 1024)) /Volumes\n/sbin/mount_tmpfs -s $((16 * 1024 * 1024)) /System/Volumes/Preboot\n/sbin/mount_tmpfs -s $((4 * 1024 * 1024)) /System/Volumes/xarts\n/sbin/mount_tmpfs -s $((4 * 1024 * 1024)) /System/Volumes/Hardware\nset +ex\necho \"y700-min rc.temporaryDataVolume: tmpfs Data (${DATA_MB} MiB) ready\"\n"
+}

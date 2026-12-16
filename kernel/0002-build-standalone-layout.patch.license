@@ -1,0 +1,6 @@
+SPDX-FileCopyrightText: 2026 yzddMr6 and contributors
+SPDX-FileCopyrightText: 2026 the y700-gen4-xnu contributors
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+This patch changes a build script of onepluspad-2pro-macos, not XNU: tools/build-support/kernel.py.
+Changed by the y700-gen4-xnu contributors, 2026-12-11.

@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# The Y700 Gen4 (TB322FC, "elden") board facts of the WCN7861 Wi-Fi path, in the form of reference A's boards/erhai/board.toml [wifi]
+# (onepluspad-2pro-macos@403128f), read by drivers/Y700Wifi/compile.py into ErhaiWifiBoard.h (the header name the core includes).
+# Source of every value: the tablet's own running Linux device tree, build host inputs/y700-live.dtb (kernel 7.3.4-edge-sm8750, the
+# kernel whose ath12k runs this chip today); the DT itself is not in this repository. Cross-checked with 5aaee9's TB322FC port
+# (tb322fc-unixnu-macos@8341b1c package/Tb322fcWifi) and UniXNU_elden@a0a8e6a docs/WLAN-POWER-NATIVE.md.
+#
+# Live DT: wcn7860-pmu { wlan-enable-gpios = <&tlmm 16 0>; bt-enable-gpios = <&pm8550ve_f_gpios(pmic@5) 3 0>; pinctrl wlan-en-state
+# (gpio16, pull-down, output-low) and bt-default-state/sw-ctrl-pins (gpio18, pull-down); clocks = <&rpmhcc 6> }; pcie@1c00000/pcie@0
+# { reset-gpios = <&tlmm 102 1>; wake-gpios = <&tlmm 104 0>; wifi@0 compatible "pci17cb,110e", firmware-name "LENOVO/elden" };
+# pcie0-default-state: clkreq gpio103 (pcie0_clk_req_n, pull-up), wake gpio104 (pull-up), perst gpio102 (pull-down).
+# Pins and rails are the same as reference A's erhai board (also SM8750 + a peach chip); only the regulators' DT ranges differ, and
+# the voted minimums below are the chip's need (SUN's WCN7861 votes, piano's and erhai's DTs), all inside elden's ranges.
+
+[wifi]
+wlan_en = 16
+sw_ctrl = 18        # read only: the chip's answer
+perst = 102
+clkreq = 103
+wake = 104
+bt_en = [5, 3]      # PM8550VE (SID 5) GPIO 3; level 1 only reads it, nothing here drives it
+# Elden extras (5aaee9 Tb322fcWifiBoard.cpp, from the vendor DT elden.dts; not in the live mainline DT): read by stage 1,
+# written only as the drivers/Y700Wifi notes say.
+host_sol = 202      # TLMM GPIO 202 "wlan_host_sol"
+
+# The six PMU rails in the DT's supply order (vote order 1..6), then the PHY's two LDOs (read only, never voted).
+# live DT range -> voted minimum (min_mv) .. max_mv
+[[wifi.rails]]
+supply = "vddio"            # vreg_l3f_1p8, live 1800..1800
+regulator = "vreg_l3f_1p8"
+resource = "ldof3"
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"         # vreg_l2f_1p2, live 1200..1200
+regulator = "vreg_l2f_1p2"
+resource = "ldof2"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"           # vreg_s4d_0p85, live 500..1036: the RPMh minimum is below the chip's need
+regulator = "vreg_s4d_0p85"
+resource = "smpd4"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1036
+
+[[wifi.rails]]
+supply = "vdddig"           # vreg_s5f_0p5, live 500..1000; 5aaee9's wlan_pdc messages ask for 876 on s5f too
+regulator = "vreg_s5f_0p5"
+resource = "smpf5"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vddrfa1p2"        # vreg_s7i_1p2, live 1224..1340
+regulator = "vreg_s7i_1p2"
+resource = "smpi7"
+initial_mode = "hpm"
+min_mv = 1312
+max_mv = 1340
+
+[[wifi.rails]]
+supply = "vddrfa1p8"        # vreg_s3g_1p8, live 1856..2000, initial mode 1 (LPM)
+regulator = "vreg_s3g_1p8"
+resource = "smpg3"
+initial_mode = "lpm"
+min_mv = 1864
+max_mv = 2000
+
+[[wifi.rails]]
+supply = "vdda-phy"         # vreg_l1f_0p88, live 880..920 (the PCIe0 PHY; also UFS/USB): read only
+regulator = "vreg_l1f_0p88"
+resource = "ldof1"
+initial_mode = "hpm"
+min_mv = 880
+max_mv = 920
+
+[[wifi.rails]]
+supply = "vdda-pll"         # vreg_l3g_1p2, live 1200..1256 (also the UFS PHY's PLL): read only
+regulator = "vreg_l3g_1p2"
+resource = "ldog3"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1256
+
+# Firmware (stage 4 and up): the tablet's own set, as its Linux ath12k loads it (firmware-name LENOVO/elden), copied read-only by the
+# coordinator to the build host's inputs/firmware/y700-wifi-20261213/ (armbian-firmware-full, 2026-12-13). Never in git: compile.py
+# checks each file against these pins and embeds it (.incbin). `name` is what the core asks for (refA WifiHw.h), `source` the file under
+# that folder. Linux's own log of this unit: wcn7860 hw2.0, chip_id 0x2, chip_family 0x4, board_id 0xff, soc_id 0x40210200.
+[[wifi.firmware]]
+name = "amss20.bin"
+source = "ath12k/WCN7860/hw2.0/LENOVO/elden/amss.bin"
+size = 6959168
+sha256 = "848a2f049ccfcdf4831a3983b19e2956830d094cf62c0e257f5ded4ed31120c1"
+sbl_sha256 = "6e8eaa6ac576a867a1d2bbed4cfb9592f3bcdc27108d894f0204247ac50ead2e"   # its first 512 KiB (the boot loader BHI loads)
+
+[[wifi.firmware]]
+name = "phy_ucode20.elf"
+source = "ath12k/WCN7860/hw2.0/LENOVO/elden/m3.bin"
+size = 290816
+sha256 = "092f97c96cec23892f32d5f0db0858ba49312c0592f35bb2e60299e30055d452"
+
+[[wifi.firmware]]
+name = "aux_ucode20.elf"
+source = "ath12k/WCN7860/hw2.0/LENOVO/elden/aux_ucode.bin"
+size = 61440
+sha256 = "7b9bbb9bb6d1df0fb39d8067d9829f5ec096f06c9af9d7d6e2e6d28b194f1206"
+
+[[wifi.firmware]]
+name = "bdwlan.elf"            # the one board of board-2.bin, the entry ath12k picks for this unit (board id 0xff)
+source = "ath12k/WCN7860/hw2.0/LENOVO/elden/board-2.bin"
+container_sha256 = "66f7728ce12fa0088bf27a3cae332a660b9f627668d620d278863c478806a62c"
+board = "bus=pci,vendor=17cb,device=110e,subsystem-vendor=17cb,subsystem-device=110e,qmi-chip-id=2,qmi-board-id=255"
+size = 125420
+sha256 = "c6f861550a711335e682df1c8be4a0384ba361d560225c06da23e32de014a19e"
+
+[[wifi.firmware]]
+name = "regdb.bin"
+source = "ath12k/WCN7860/hw2.0/LENOVO/elden/regdb.bin"
+size = 24278
+sha256 = "84b55a5691d02b78b96face90b2ba69718a2e617434ffb888a4943b9d2ada5a5"
+
+[[wifi.firmware]]
+name = "qdss_trace_config_v2.cfg"
+source = "ath12k/WCN7860/hw2.0/LENOVO/elden/qdss.cfg"
+size = 6237
+sha256 = "94251904525f36f69092db8abde1f5198bd32c8c5fa482448e7076e0e3bc0eab"

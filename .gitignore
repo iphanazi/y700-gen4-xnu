@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Never commit Apple files, kernels, device trees read from the tablet, or its full boot log.
+*.dmg
+*.sdk/
+*.BIN
+*.macho
+*.dtb
+*.efi
+*.o
+*.bin
+*kernel-boot*.log
+out/
+__pycache__/
+# Your own machines (tools/local.env.example) and private strings
+tools/local.env
+tools/oss/private-strings.txt
+tools/ufs/desktop-seeds.local.sha256

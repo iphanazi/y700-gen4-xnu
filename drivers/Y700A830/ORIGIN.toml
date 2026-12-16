@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Where Y700A830 comes from (task G2, docs/gpu-g2.md). Only our glue and the patch are in this repository; the core is read from reference
+# A's checkout on the build host and drivers/Y700A830/compile.py stops when its tree is not this one.
+[core]
+repository = "onepluspad-2pro-macos (reference A), build host ~/y700-macos/onepluspad-2pro-macos"
+commit = "403128f1fb40a38b2d72ed0c21ed60e0a734bbe5"
+path = "drivers/soc/gpu/PianoA830"
+upstream = "UniXNU-xiaomipad8pro 5ba8df86d8957842d5f6e7a26b22b492b1e2746e package/PianoA830 (refA drivers/soc/gpu/ORIGIN.toml), the commit 5aaee9 builds (tb322fc-unixnu-macos@8341b1c upstream.lock.json piano_a830)"
+license = "MIT (adreno830, kits) AND BSD-2-Clause-Patent (board)"
+# sha256 of the lines "<sha256 of file>  ./<path>" of every file, sorted by path bytes (compile.py computes it the same way)
+tree_sha256 = "36570b360b0e1c68d3f118eacd569591f8a95b9f3bd5a5aa2b9b1b3442d9e493"
+files = 259
+changed = "core.patch (made by mkpatch.py from the tree above): P1 RPMh sender choice, P2 no CX host interrupt, P3 recovery off, P4 no TrustZone wait-queue interrupt, P5 one GMU cold boot, P6 CX GDSC power-up-complete wait, and the stage-end hook"
+
+[glue]
+repository = "tb322fc-unixnu-macos (5aaee9), build host ~/y700-macos/tb322fc-unixnu-macos"
+commit = "8341b1c"
+ported = [
+  "package/Tb322fcA830/Tb322fcA830Board.cpp -> Y700A830Board.cpp (fillBoard, bootArgument, measuredSocId, the status/trace hooks, the secure-call lock; changes marked Y700:)",
+  "package/Tb322fcA830/Tb322fcGpuInputs.h -> Y700GpuInputs.h (names only)",
+  "package/Tb322fcA830/Tb322fcA830.h -> Y700A830.h",
+  "package/Tb322fcA830/Tb322fcA830Start.cpp a830StartThread -> Y700A830.cpp startThread (no delay, no AGXAccelerator)",
+  "scripts/build-tb322fc-a830.py stage_firmware and source lists -> compile.py",
+]
+entry = "drivers/Y700GpuProbe/Y700GpuProbe.cpp (task G0): the class shape and the /chosen/y700-gpu and MIDR checks"

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Where the display drivers come from. All are BSD-2-Clause-Patent. Only the differences and the user-space plug-in are in this repository; the rest is
+# read from the reference checkouts on the build host, and tools/build-drivers.sh stops when their content is not what is named here.
+[NativeGopDisplay]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+path = "drivers/soc/display/NativeGopDisplay in the reference onepluspad-2pro-macos, commit 403128f1fb40a38b2d72ed0c21ed60e0a734bbe5, which imported it"
+file = "/project/drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp"
+sha256 = "436b5ca97ec0abfe1da257cee4019d7e3906c4900bcea37920f20f7377619c1c"
+changed = "NativeGopDisplay.patch"
+
+[NativeSoftGpu]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+path = "package/NativeSoftGpu"
+file = "/build/driver-inputs/native/package/NativeSoftGpu/NativeSoftGpu.cpp"
+sha256 = "457387a5134e618bf0dc7274b552c7076ec0f4e93c2a606bb2bfae1c65792ad0"
+changed = ""
+
+[NativeSoftMetal]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "2438556c77c90c22c7b76e57eb8b40c44b35f1af"
+path = "package/NativeSoftMetal, copied to drivers/NativeSoftMetal with its LICENSE and UPSTREAM because it is built on a Mac"
+file = "/w/drivers/NativeSoftMetal/NativeSoftMetalPlugin.mm"
+sha256 = "b14348ec837673bed7f9225e8ed58365b0071c11b4a81f35525e12884ca06fea"
+changed = "NativeSoftMetal.patch"

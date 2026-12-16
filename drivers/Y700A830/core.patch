@@ -1,0 +1,263 @@
+diff -ruN orig/adreno830/A830Dcvs.cpp new/adreno830/A830Dcvs.cpp
+--- orig/adreno830/A830Dcvs.cpp	2026-12-14 17:06:37.900809468 +0800
++++ new/adreno830/A830Dcvs.cpp	2026-12-14 17:06:37.946262620 +0800
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "A830Dcvs.h"
++#include "Y700Hooks.h"   /* UniXNU-y700 */
+ #include "A830Profile.h"
+ #include "A830Regs.h"
+ #include "Adreno830Status.h"
+@@ -817,6 +818,19 @@
+             /* annibale (kernel-sequences 13): a vote the GMU did not acknowledge ends the frequency changes for this boot;
+              * the GPU keeps the level it acknowledged last, and so does the next GMU start (HFI M9 of the target). */
+             stopped_=true;stats_.votesStopped=true;
++            /* UniXNU-y700 (P7): reported, and one last vote to the lowest level (160 MHz) before the changes end. */
++            const uint8_t kept=level_;
++            IOReturn last=A830ReturnNotResponding;
++            if(y700_gpu_vote_hold_lowest()) {   /* also when level_ is 1: the unacknowledged vote may still have taken effect */
++                const uint8_t lowBus=busOf(1);
++                power_->lock();
++                last=power_->phase()==A830PowerActive?ops_.perfVote(ops_.context,1,annibale_?uint32_t(lowBus):lowBus|A830_HFI_BW_NO_AB)
++                                                      :A830ReturnNotResponding;
++                if(last==kIOReturnSuccess)power_->noteVoted(1,lowBus);
++                power_->unlock();
++                if(last==kIOReturnSuccess) {account(now);level_=1;bus_=lowBus;}
++            }
++            y700_gpu_vote_unacked(level,kept,level_,unsigned(result),unsigned(last));
+             power_->setTarget(level_,bus_);
+             return;
+         }
+diff -ruN orig/adreno830/A830Recovery.cpp new/adreno830/A830Recovery.cpp
+--- orig/adreno830/A830Recovery.cpp	2026-12-14 17:06:37.903285046 +0800
++++ new/adreno830/A830Recovery.cpp	2026-12-14 17:06:37.945956260 +0800
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "A830Recovery.h"
++#include "Y700Hooks.h"   /* UniXNU-y700 */
+ #include "A830Regs.h"
+ #include "Adreno830Status.h"
+ 
+@@ -116,6 +117,8 @@
+ 
+ IOReturn A830Recovery::runPending()
+ {
++    /* UniXNU-y700 (P3): no recovery unless the board allows it: the report is dropped, nothing is read or written. */
++    if(!y700_gpu_recovery_allowed()) {__atomic_store_n(&pendingCause_,uint8_t(A830FaultNone),__ATOMIC_RELEASE);return A830ReturnNotResponding;}
+     if(!pending())return kIOReturnSuccess;
+     a830ExitTrace.stage(A830ExitStage::PowerWait);
+     power_->lock();
+@@ -171,6 +174,7 @@
+ 
+ IOReturn A830Recovery::recover(uint8_t cause,uint64_t detail)
+ {
++    if(!y700_gpu_recovery_allowed())return A830ReturnNotResponding;   /* UniXNU-y700 (P3) */
+     if(!initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return kIOReturnBadArgument;
+     power_->lock();
+     /* Keep the published report visible to admission until the worker closes the shell gate. */
+@@ -376,6 +380,7 @@
+ 
+ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
+ {
++    if(!y700_gpu_recovery_allowed()) {__atomic_store_n(&running_,false,__ATOMIC_RELEASE);return A830ReturnNotResponding;}   /* UniXNU-y700 (P3) */
+     if(lost()) {
+         if(faultPending())__atomic_store_n(&pendingCause_,uint8_t(A830FaultNone),__ATOMIC_RELEASE);
+         __atomic_store_n(&running_,false,__ATOMIC_RELEASE);
+diff -ruN orig/adreno830/Adreno830Start.cpp new/adreno830/Adreno830Start.cpp
+--- orig/adreno830/Adreno830Start.cpp	2026-12-14 17:06:37.905233787 +0800
++++ new/adreno830/Adreno830Start.cpp	2026-12-14 17:06:37.946885924 +0800
+@@ -5,6 +5,7 @@
+  * recovery (A830Recovery) run later: the same stage bodies, re-entered without the once-per-boot parts. The bring-up
+  * profile (A830Profile.h) is set in S0; what it changes here is listed in Adreno830Start.h. */
+ #include "Adreno830Start.h"
++#include "Y700Hooks.h"   /* UniXNU-y700 */
+ #include "NativeAdrenoFenceSeq.h"
+ #include "Adreno830Status.h"
+ #include "A830Profile.h"
+@@ -198,7 +199,7 @@
+ #endif
+ };
+ 
+-extern "C" {__attribute__((weak)) volatile uint32_t sm8750_aoss_qmp_owner;}
++extern "C" {extern volatile uint32_t sm8750_aoss_qmp_owner;}   /* UniXNU-y700 (P9): the kernel's word (kernel/0070) */
+ namespace {
+ Adreno830Device g830;
+ /* UniXNU-piano (2026-11-23, GPU-PAGED P1, NativeAdrenoVm.h): the GPU VM's mode and limits, set by the board before S3. */
+@@ -1373,7 +1374,7 @@
+                 qmpLocked=__atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,uint32_t(Sm8750RpmhLockOwnerGpu),false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED);
+                 if(!qmpLocked)qmpDelay(nullptr,1000);
+             }
+-            const int rc=Sm8750AossQmpSendAcdState(&d->qmp,b->knobs.acd?1:0);
++            const int rc=qmpLocked?Sm8750AossQmpSendAcdState(&d->qmp,b->knobs.acd?1:0):int(Sm8750AossQmpBusy);   /* UniXNU-y700 (P8) */
+             if(qmpLocked) {
+                 uint32_t expected=uint32_t(Sm8750RpmhLockOwnerGpu);
+                 __atomic_compare_exchange_n(&sm8750_aoss_qmp_owner,&expected,0u,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+@@ -1436,6 +1437,7 @@
+     uint32_t queues=0,intid=0;
+     Sm8750SmcResult info={};
+     if(Sm8750ScmWaitqInfo(&d->scm,&queues,&intid,&info)!=Sm8750ScmOk || intid<32 || intid>=1020)intid=b->irq_scm_waitq;
++    intid=0;   /* UniXNU-y700 (P4): never attach TrustZone's wait-queue interrupt; GET_WQ_CTX is polled every 1 ms */
+     uint32_t readback=0;uint64_t router=0;
+     const IOReturn attached=spi(intid) ? spiAttach(intid,true,Sm8750ScmWaitqIrq,&d->scm,&readback,&router) : kIOReturnUnsupported;
+     if(attached==kIOReturnSuccess && (readback&A830IrqReadbackMask)==A830IrqReadbackEdge)Sm8750ScmSetIrqAttached(&d->scm,1);
+@@ -1846,7 +1848,7 @@
+             qualLog("R3b ACD refused at HFI M3 (attempt %u, value %#x): AOP told val 0 (rc %d), the next GMU start runs without ACD "
+                     "(cap 734 MHz)",unsigned(attempt),unsigned(d->hfi.failure().value),rc);
+         }
+-        if(fatal || attempt>=3)return r;
++        if(fatal || attempt>=1)return r;   /* UniXNU-y700 (P5): one GMU cold boot, no forceOff() and no retry */
+         /* Not one acknowledgement with the Linux queue layout: the KGSL layout on the next attempt (4.7.5). */
+         const bool kgsl=layout==A830HfiLayoutLinux && f->step>=A830S5StepM1 && f->step<=A830S5StepM9 && !d->hfi.firstAckSeen();
+         d->gmu.forceOff();
+@@ -2263,7 +2265,7 @@
+     env.scratch_iova=GpuScratchIova;
+     env.vm={nullptr,probeAllocate,probeRelease,probeMap,probeUnmap,probeMaintain,probeFaults,probePolicy};
+     env.timer=&d->timer;env.ao_counter=aoCounter;
+-    env.recovery=nullptr;env.recover=selfTestRecover;
++    env.recovery=nullptr;env.recover=y700_gpu_recovery_allowed()?selfTestRecover:nullptr;   /* UniXNU-y700 (P3) */
+     env.coherent=b->knobs.coherent;env.coherent_given=(b->flags&(1u<<Adreno830KnobCoherent))!=0;
+     env.cohtest=b->knobs.cohtest!=0;env.timeout_us=0;
+     A830SelfTest test(env);
+@@ -2272,15 +2274,17 @@
+     if(r!=kIOReturnSuccess)
+         return refuse(f,failure.step,failure.reason?failure.reason:A830ReasonIrqWiring,failure.reg,failure.value,failure.expect,r);
+ #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
++    if(y700_gpu_recovery_allowed()) {   /* UniXNU-y700 (P3): the tier probe calls recover() (tierProbe), so it runs only with the recovery */
+     TierProbe tier{d};
+     NativeAdrenoMemory::qualifyTier(d->gpu_context.outputBits(),native_adreno_wc_enabled,
+         b->knobs.coherent==2 || d->selftest.coherence.level>=A830CoherenceFull,tierProbe,&tier,tierProbeLine);
+     if(tier.blocked)
+         return refuse(f,A830S8StepStart,A830ReasonSmmuFault,ProbeIova,0,0,kIOReturnIOError);
++    }
+ #endif
+     /* 112 (GPU_CC frequency-limit events), optional. */
+     adreno830_status_step(A830S8StepCxHost);
+-    d->irq.attachCxHost(b->irq_cx_host);
++    (void)b->irq_cx_host;   /* UniXNU-y700 (P2): no attachCxHost (INTID 112 is not in the tablet's tree; it writes CX_MISC interrupt registers) */
+     return kIOReturnSuccess;
+ }
+ 
+@@ -2732,7 +2736,7 @@
+     d->power_state.init(power,d->power_win,d->power_env,d->power_ops);
+     d->power_state.setFaultSink(powerFaultSink,nullptr);
+     A830RecoveryConfig recovery;
+-    recovery.enabled=true;   /* M10: a global loss is recovered first */
++    recovery.enabled=y700_gpu_recovery_allowed()!=0;   /* UniXNU-y700 (P3); upstream: true (M10) */
+ #ifdef ADRENO830_MACOS
+     /* UniXNU-piano: piano-gpu-hang-ms, the no-progress time the software watchdog calls a hang (the board keeps it in 1000..60000). A
+      * full-panel pass at the annibale clocks (160-342 MHz) can run past the 2 s that suit the 13T's iPadOS work. */
+@@ -3244,6 +3248,7 @@
+         adreno830_status_end(stage,uint32_t(elapsed>UINT32_MAX?UINT32_MAX:elapsed));
+         const bool stop=result==kIOReturnSuccess && stopAfter(board,stage);
+         traceStageEnd(stage,result,failure,elapsed,stop);
++        y700_gpu_stage_end(stage,int(result),failure.step,failure.reason,failure.reg,failure.value,failure.expect);   /* UniXNU-y700 */
+         if(result!=kIOReturnSuccess) {
+             failure.stage=stage;failure.ior=result;
+             g830.failure=failure;
+diff -ruN orig/adreno830/platform/sm8750/Sm8750GpuPower.c new/adreno830/platform/sm8750/Sm8750GpuPower.c
+--- orig/adreno830/platform/sm8750/Sm8750GpuPower.c	2026-12-14 17:06:37.910235199 +0800
++++ new/adreno830/platform/sm8750/Sm8750GpuPower.c	2026-12-14 17:06:37.946582301 +0800
+@@ -22,6 +22,7 @@
+     CbcrEnable = 1u << 0, CbcrHwCtl = 1u << 1, CbcrNocFsm = 7u << 28, CbcrNocFsmOn = 2u << 28, CbcrClkOff = 1u << 31,
+     PllOutctrl = 1u << 0, PllResetN = 1u << 2, PllLockDet = 1u << 31, PllStandby = 0, PllRun = 1, PllOutputs = 7,
+     GdscSwCollapse = 1u << 0, GdscRetainFf = 1u << 11, GdscPwrOn = 1u << 31, GdscPowerDownComplete = 1u << 15,
++    GdscPowerUpComplete = 1u << 16,         /* UniXNU-y700 (P6): CFG_GDSCR POWER_UP_COMPLETE */
+     RcgUpdate = 1u << 0, RcgRootEn = 1u << 1, RcgRootOff = 1u << 31,
+     RcgCfgMask = 0x10371f,                  /* SRC_DIV, SRC_SEL, MODE, HW_CLK_CTRL */
+     Gpll0Votes = 0x18000,
+@@ -81,7 +82,7 @@
+ /* GCC_APCS_CLOCK_BRANCH_ENA_VOTE 0x52000 also holds PCIe0's branch votes (PaganiWifi): the two read-modify-writes must not interleave.
+  * The weak lock word of SOC kits/Sm8750Platform/PeripheralIO.h, the protocol its 0x52008 users follow: 0 free, else the holder's tag,
+  * tried every 10 us for at most 50 ms; a holder that never gives it back does not stop the power sequence, the update then goes ahead. */
+-__attribute__((weak)) volatile uint32_t sm8750_gcc_vote_owner;
++extern volatile uint32_t sm8750_gcc_vote_owner;   /* UniXNU-y700 (P9): the kernel word (kernel/0070), not a weak copy */
+ enum {GccVoteOwner = 0x41383330, GccVoteSteps = 5000};
+ 
+ static Sm8750GpuPowerStatus gcc_gpll0_vote(Ctx *c, uint32_t value)
+@@ -257,6 +258,24 @@
+     return update(c, Sm8750GpuGpuCc, Pll0Mode, PllOutctrl, PllOutctrl);
+ }
+ 
++/* UniXNU-y700 (P6): after GDS_HW_CTRL PWR_ON, CFG_GDSCR POWER_UP_COMPLETE (bit 16) before the next GPU_CC access, as reference A's
++ * e96b233 does (docs/gpu-plan.md, section 1); an all-ones read (an unclocked block) never counts as done. 2 ms, 1 us apart. */
++static Sm8750GpuPowerStatus cx_power_up_complete(Ctx *c)
++{
++    for (unsigned spent = 0;; spent++) {
++        uint32_t value;
++        Sm8750GpuPowerStatus s = rd(c, Sm8750GpuGpuCc, CxCfgGdscr, &value);
++        if (s)
++            return s;
++        if (value != UINT32_MAX && (value & GdscPowerUpComplete))
++            return Sm8750GpuPowerOk;
++        if (spent == 2000)
++            return Sm8750GpuPowerTimeout;
++        if ((s = wait_us(c, 1)))
++            return s;
++    }
++}
++
+ static const uint32_t critical_cbcrs[] = {0x9004, 0x9008, 0x9064, 0x90cc, 0x93a4, 0x93a8};
+ /* cx_gmu, cxo, hub_cx_int: DT GMU clocks; hlos1_vote_gpu_smmu: kgsl_smmu; demet, hub_aon: not in
+  * the DT, kept from the author's tested sequence. All but cxo (BRANCH_HALT) are HALT_VOTED. */
+@@ -295,8 +314,8 @@
+     /* gpu_cc_cx_gdsc: wait values 2/2/8, SW_COLLAPSE off, PWR_ON in gds_hw_ctrl, RETAIN_FF_ENABLE. */
+     trace->step = Sm8750GpuStepCxGdsc;
+     if ((s = update(c, Sm8750GpuGpuCc, CxGdscr, 0xfff007, 0x228000)) || (s = wait_us(c, 1)) ||
+-        (s = poll(c, Sm8750GpuGpuCc, CxGdsHwCtrl, GdscPwrOn, GdscPwrOn, 2000)) || (s = wait_us(c, 1)) ||
+-        (s = update(c, Sm8750GpuGpuCc, CxGdscr, GdscRetainFf, GdscRetainFf)))
++        (s = poll(c, Sm8750GpuGpuCc, CxGdsHwCtrl, GdscPwrOn, GdscPwrOn, 2000)) || (s = cx_power_up_complete(c)) ||
++        (s = wait_us(c, 1)) || (s = update(c, Sm8750GpuGpuCc, CxGdscr, GdscRetainFf, GdscRetainFf)))
+         return s;
+ 
+     /* GPLL0 (600 MHz, owned by boot firmware) feeds the hub RCG: route it and check its rate. */
+diff -ruN orig/adreno830/platform/sm8750/Sm8750Rpmh.c new/adreno830/platform/sm8750/Sm8750Rpmh.c
+--- orig/adreno830/platform/sm8750/Sm8750Rpmh.c	2026-12-14 17:06:37.910423128 +0800
++++ new/adreno830/platform/sm8750/Sm8750Rpmh.c	2026-12-14 17:06:37.941415594 +0800
+@@ -1,5 +1,6 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "Sm8750Rpmh.h"
++#include "Y700Hooks.h"   /* UniXNU-y700 */
+ #include <stddef.h>
+ 
+ /* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
+@@ -644,7 +645,9 @@
+         if (!command_ok(&cmds[i]))
+             return Sm8750RpmhArgument;
+ #ifdef ADRENO830_MACOS
+-    if (!response) {
++    /* UniXNU-y700 (P1): the kernel's sender only with y700-gpu-rpmh=kernel; by default the driver's own transact() below, under the
++     * DRV-2 lock, so the kernel's RPMh initialisation (kernel/0003 keeps it off) is not started. */
++    if (!response && y700_gpu_rpmh_kernel()) {
+         struct piano_rpmh_cmd batch[Sm8750RpmhMaxCommands];
+         for (unsigned i = 0; i < n; i++) {
+             batch[i].addr = cmds[i].addr;
+diff -ruN orig/adreno830/Y700Hooks.h new/adreno830/Y700Hooks.h
+--- orig/adreno830/Y700Hooks.h	1970-01-01 08:00:00.000000000 +0800
++++ new/adreno830/Y700Hooks.h	2026-12-14 17:06:37.940896992 +0800
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* UniXNU-y700 (task G2, docs/gpu-g1.md section 2.2): the hooks the Y700 port adds to the core. drivers/Y700A830/core.patch calls them;
++ * drivers/Y700A830/Y700A830Board.cpp defines them. The core itself is reference A's (onepluspad-2pro-macos@403128f
++ * drivers/soc/gpu/PianoA830 = UniXNU-xiaomipad8pro 5ba8df86, the core 5aaee9 builds), unchanged apart from these calls. */
++#ifndef Y700_HOOKS_H
++#define Y700_HOOKS_H
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* P1: nonzero = RPMh writes go through the kernel's piano_rpmh_write_batch (boot argument y700-gpu-rpmh=kernel); 0 (default) = the
++ * driver's own sender (transact() under the DRV-2 lock), which does not start the kernel's RPMh initialisation (kernel/0003). */
++int y700_gpu_rpmh_kernel(void);
++/* P3: nonzero = the recovery may run. 0 in task G2's build: no recover(), no runPending(), no tier probe, no self-test recovery. */
++int y700_gpu_recovery_allowed(void);
++/* The end of each stage the core ran: S index, its result and failure record (for the board's PASS/FAIL lines). */
++void y700_gpu_stage_end(unsigned stage, int result, unsigned step, unsigned reason, uint64_t reg, uint64_t value, uint64_t expect);
++/* P7 (desk5): a GPU perf vote the GMU did not acknowledge (annibale then ends the frequency changes for the boot). Nonzero from
++ * y700_gpu_vote_hold_lowest = try one last vote to the lowest level first. y700_gpu_vote_unacked reports what happened: the level
++ * wanted, the level acknowledged last, the level now (1 when the last vote went through), the failed vote's result and the last one's. */
++int y700_gpu_vote_hold_lowest(void);
++void y700_gpu_vote_unacked(unsigned wanted, unsigned kept, unsigned now, unsigned result, unsigned last);
++#ifdef __cplusplus
++}
++#endif
++#endif

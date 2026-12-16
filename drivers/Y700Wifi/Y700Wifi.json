@@ -1,0 +1,33 @@
+{
+  "name": "Y700Wifi",
+  "bundle": "com.y700.driver.Y700Wifi",
+  "version": "1.0.0",
+  "objects": "Y700Wifi/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.y700.driver.Y700WifiFw0": "1.0.0",
+    "com.y700.driver.Y700WifiFw1": "1.0.0",
+    "com.y700.driver.Y700WifiFw2": "1.0.0",
+    "com.y700.driver.Y700WifiFw3": "1.0.0",
+    "com.y700.driver.Y700WifiFw4": "1.0.0",
+    "com.y700.driver.Y700WifiFw5": "1.0.0",
+    "com.y700.driver.Y700WifiFw6": "1.0.0",
+    "com.y700.driver.Y700WifiFw7": "1.0.0"
+  },
+  "personalities": {
+    "Y700Wifi": {
+      "CFBundleIdentifier": "com.y700.driver.Y700Wifi",
+      "IOClass": "PianoWifi",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "Y700Wifi"
+    }
+  }
+}

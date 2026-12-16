@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Upstream provenance for drivers/Y700Usb (task/k3).
+
+[dwc3_gadget_core]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f"
+license = "BSD-2-Clause-Patent"
+files = [
+  "drivers/soc/usb/PianoDwc3/LICENSE",
+  "drivers/soc/usb/PianoDwc3/Dwc3Regs.h",
+  "drivers/soc/usb/PianoDwc3/Dwc3Gadget.h",
+  "drivers/soc/usb/PianoDwc3/SmmuStream.h",
+  "drivers/soc/usb/PianoDwc3/LogCursor.h",
+  "drivers/soc/usb/PianoDwc3/TxFifoPlan.h",
+  "drivers/soc/usb/PianoDwc3/Ncm.h",
+  "drivers/soc/usb/PianoDwc3/UsbDescriptors.h",
+  "drivers/soc/usb/PianoDwc3/PianoUsbHw.h",
+  "drivers/soc/usb/PianoDwc3/PianoDwc3.cpp",
+]
+
+[elden_board_resources]
+repo = "UNIXNU_elden_TAY"
+commit = "fdd0265"
+license = "the repository has none; the two headers of soc/sm8750/include and EldenRecoveryUsbLog.h have the line SPDX-License-Identifier: BSD-2-Clause-Patent, the console hook patch has no licence"
+use = "facts of this tablet (addresses, USB numbers) and the idea of a kernel log ring that the driver drains (kernel/0060); no code. Y700PmicReset.h was written again from a description"
+files = [
+  "soc/sm8750/include/EldenUsbResources.h",
+  "soc/sm8750/include/EldenPonResources.h",
+  "patches/xnu/elden-usb-console-hook.patch",
+  "scripts/driver-patches/EldenRecoveryUsbLog.h",
+  "scripts/driver-patches/EldenUsbDebugXnu.inc",
+]
+
+[host_console_reference]
+repo = "UniXNU-native"
+commit = "2438556"
+license = "BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang (README.md at that commit; the files have no line of their own)"
+use = "tools/usb-log.sh, tools/usb-type.sh (opening the serial port), tools/input-forward.py"
+files = [
+  "tooling/native/usb-console.py",
+  "tooling/native/piano-input.py",
+]
+
+[usb_hid_keyboard_input]
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f"
+license = "BSD-2-Clause-Patent"
+files = [
+  "drivers/soc/usb/PianoDwc3/HidInput.h",
+  "drivers/soc/usb/PianoDwc3/PianoDwc3.cpp",
+  "drivers/board/erhai/keyboard/HidReports.h",
+]
+
+[usb_cdc_ncm_network]
+# task/n1: the CDC-NCM network function (y700-usb-net=1). Dwc3Gadget.h, UsbDescriptors.h, Ncm.h and TxFifoPlan.h already carried
+# the gadget side (task/k3); ported now: the IOEthernetController (UsbNet.cpp, UsbNet.h), the takeover's endpoint check, TX FIFO
+# plan and the Hal's network hooks (Y700Usb.cpp), and the host test (tests/ncm_host.cpp, plus Y700Usb's own cases).
+repo = "yzddmr6/onepluspad-2pro-macos"
+commit = "403128f"
+license = "BSD-2-Clause-Patent"
+files = [
+  "drivers/soc/usb/PianoDwc3/PianoUsbNet.cpp",
+  "drivers/soc/usb/PianoDwc3/UsbNet.h",
+  "drivers/soc/usb/PianoDwc3/PianoDwc3.cpp",
+  "drivers/soc/usb/PianoDwc3/tests/ncm_host.cpp",
+]

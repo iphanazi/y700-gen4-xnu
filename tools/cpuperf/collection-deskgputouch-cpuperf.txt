@@ -1,0 +1,68 @@
+com.apple.AppleFSCompression.AppleFSCompressionTypeDataless 1.0.0d1
+com.apple.AppleFSCompression.AppleFSCompressionTypeZlib 1.0.0
+com.apple.AppleSystemPolicy 2.0.0
+com.apple.driver.AppleCredentialManager 1.0
+com.apple.driver.AppleDiskImages2 598.60.2
+com.apple.driver.AppleEffaceableStorage 1.0
+com.apple.driver.AppleM2ScalerCSCDriver 265.0.0
+com.apple.driver.AppleMobileFileIntegrity 1.0.5
+com.apple.driver.AppleStorageDrivers 564 (no code)
+com.apple.driver.AppleThunderboltEDMService 5.0.3 (no code)
+com.apple.driver.IODARTFamily 1
+com.apple.driver.IOSlaveProcessor 1
+com.apple.driver.USBStorageDeviceSpecifics 564 (no code)
+com.apple.driver.mDNSOffloadUserClient 1.0.1b8
+com.apple.filesystems.apfs 3288.60.7
+com.apple.filesystems.hfs.kext 753.60.3
+com.apple.filesystems.lifs 1
+com.apple.filesystems.tmpfs 1
+com.apple.iokit.CoreAnalyticsFamily 1
+com.apple.iokit.IOAVFamily 1.0.0
+com.apple.iokit.IOAudio2Family 1.0
+com.apple.iokit.IOCECFamily 1
+com.apple.iokit.IOCryptoAcceleratorFamily 1.0.1
+com.apple.iokit.IOGraphicsFamily 600
+com.apple.iokit.IOHDCPFamily 1.0.0
+com.apple.iokit.IOHIDEventDriver 2.0.0 (no code)
+com.apple.iokit.IOHIDEventDriverSafeBoot 2.0.0 (no code)
+com.apple.iokit.IOHIDFamily 2.0.0
+com.apple.iokit.IOHIDSystem 2.0.0 (no code)
+com.apple.iokit.IOMobileGraphicsFamily 343.0.0
+com.apple.iokit.IONetworkingFamily 3.4
+com.apple.iokit.IOPCIFamily 2.9
+com.apple.iokit.IOReportFamily 47
+com.apple.iokit.IOSkywalkFamily 1.0
+com.apple.iokit.IOStorageFamily 2.1
+com.apple.iokit.IOSurface 403.1
+com.apple.iokit.IOTimeSyncFamily 1510.9
+com.apple.kec.Libm 1
+com.apple.kec.corecrypto 27.0
+com.apple.kec.pthread 1
+com.apple.kernel -
+com.apple.kext.AppleMatch 1.0.0d1
+com.apple.kext.CoreTrust 1
+com.apple.kpi.bsd 27.3.0 (no code)
+com.apple.kpi.dsep 27.3.0 (no code)
+com.apple.kpi.iokit 27.3.0 (no code)
+com.apple.kpi.libkern 27.3.0 (no code)
+com.apple.kpi.mach 27.3.0 (no code)
+com.apple.kpi.private 27.3.0 (no code)
+com.apple.kpi.unsupported 27.3.0 (no code)
+com.apple.plugin.IOgPTPPlugin 1510.9
+com.apple.security.AppleImage4 7.0.0
+com.apple.security.Image4 1.0.0
+com.apple.security.quarantine 4
+com.apple.security.sandbox 300.0
+com.unixnu.driver.ARMPlatformStandIn 1.0.0
+com.unixnu.driver.NativeGopDisplay 1.0.0
+com.unixnu.driver.NativeRamBlock 1.0.0
+com.unixnu.driver.Y700Usb 1.0.0
+com.y700.driver.Y700A830 1.0.0
+com.y700.driver.Y700CpuPerf 1.0.0
+com.y700.driver.Y700KeyStore 1.0.0
+com.y700.driver.Y700NullEthernet 1.0.0
+com.y700.driver.Y700SoftwareAES 1.0.0
+com.y700.driver.Y700Touch 1.0.0
+com.y700.driver.Y700Ufs 1.0.0
+y700.start.IOMobileGraphicsFamily 1.0.0 (no code)
+y700.start.tmpfs 1.0.0 (no code)

@@ -1,0 +1,1059 @@
+NativeGopDisplay for the Y700 (origin: ORIGIN.toml, licence BSD-2-Clause-Patent as the file itself). Six changes: it refuses a framebuffer that is not
+the one the device tree and the panel have, it cannot reach any other driver (except, for the GPU fence rule, Y700A830's service by class), it names the process that submits the first frame, and with
+native-gop-display-sample=0 (K4, desk2; default 1, as before) it reads the panel back only until the first lit frame and for thumbnails. With a GPU fence partner
+(M1, desk-6) copy mode bit 1 maps no surface cacheable: the invalidate a cached read needs is DC CIVAC under the hypervisor's stage 2,
+which can write CPU lines back over the GPU's frame; those surfaces are read uncached.
+The parallel row copy (G2, desk4f): never more bands than its array holds (16 / rectangles), and a refresh cut short while several bands
+copied is logged with each band's last row and makes the next job compose the panel whole (six stale stripes on desk4d's lock screen).
+K5g (desk7m2): rotate_surface, the framebuffer interface's only rotation call, is recorded ("y700-rotate-surface") and logged,
+its answer unchanged (unsupported: WindowServer rotates in software).
+D1 (desk-fps): a stats line every y700-dstat seconds (default 10; "Y700Display: ... frames, copied MB, copy ms p50/p95/max, fps");
+y700-ddirty=1 writes only the 256-pixel row segments whose hash changed (new file Y700Display.h, tests/display_host.cpp); y700-dmt=N
+gives N bands only to a job whose GPU work the display hold showed retired; y700-dfb=1 maps the framebuffer cacheable and cleans every
+stored span (DC CVAC); y700-dbench=S one measurement run. All but the stats line off by default (docs/status/d1.md).
+
+--- a/NativeGopDisplay/GopCompose.h
++++ b/NativeGopDisplay/GopCompose.h
+@@ -465,6 +465,9 @@
+   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
+   uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
+   uint64_t holdWatermark = 0;   // active GPU display-hold watermark at swap admission (0: none)
++  // Y700 (D1): the display hold answered at this job's own admission (with a watermark, or that no hold was open, and then the fence
++  // was taken after that answer). A merge keeps the newer job's: an older watermark says nothing about the newer frame.
++  bool holdKnown = false;
+ };
+ // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
+ // union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
+--- a/NativeGopDisplay/NativeGopDisplay.cpp
++++ b/NativeGopDisplay/NativeGopDisplay.cpp
+@@ -48,6 +48,7 @@
+ #include <libkern/c++/OSString.h>
+ #include <pexpert/device_tree.h>
+ #include <sys/kauth.h>
++#include <sys/proc.h>
+ #include <sys/sysctl.h>
+ #include "../PianoDpu/PianoDpuFlipClient.h"   // the zero-copy flip's request (native-gop-display-flip=1)
+ #include "../PianoDpu/DpuModes.h"
+@@ -68,10 +69,37 @@
+ #include "../include/PianoGpuQualificationDisplay.h"
+ #include "DisplayHold.h"
+ #include "FrameTrace.h"                       // the frame timeline ring (machdep.erhai_trace_display_on, off by default)
++#include "Y700Display.h"                       // Y700 (D1): the stats line, the dirty segments
++
++// Y700: the framebuffer memory is the only hardware this driver may touch. It reaches everything else (display controller, backlight,
++// touch, GPU) by asking another driver that it finds by class, so here it never finds one. tools/build-drivers.sh checks the object.
++static OSDictionary *otherDriver(const char *) {return nullptr;}
++// Y700 (G7/G8): the one exception, the GPU's fence rule (native-gop-display-gpu-fence=1): Y700A830's service, which answers only
++// "native-adreno-fences" (drivers/Y700A830/Y700A830.cpp). drivers/compile.py checks that this is the only lookup.
++static OSDictionary *gpuFenceDriver() {return IOService::serviceMatching("Y700A830");}
++
++// Y700: the panel as the tablet's firmware sets it up. The last byte is below 0xfde14800.
++static constexpr uint64_t kPanelBase = 0xfc800000, kPanelWidth = 1904, kPanelHeight = 3040, kPanelRow = 7616;
++static_assert(kPanelRow == kPanelWidth * 4 && kPanelBase + kPanelRow * kPanelHeight == 0xfde14800, "the panel's framebuffer");
++
++// Y700 (D1): with y700-dfb=1 the framebuffer is mapped cacheable (kIOMapCopybackCache) and every span the driver stores is cleaned to
++// the point of coherency (DC CVAC: write back, keep the line; the display controller reads memory, it does not snoop) before the
++// band reports done. Only the framebuffer's own lines; DC CVAC never discards, so it is not M1's DC IVAC-as-CIVAC problem. Barrier: the
++// band's dsb sy after its last row.
++static void cleanToPoC(const uint8_t *start, uint64_t length)
++{
++    uint64_t ctr;
++    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++    const uint64_t line = 4ull << ((ctr >> 16) & 15);   // DminLine
++    const uintptr_t end = reinterpret_cast<uintptr_t>(start) + length;
++    for (uintptr_t p = reinterpret_cast<uintptr_t>(start) & ~(line - 1); p < end; p += line)
++        __asm__ volatile("dc cvac, %0" ::"r"(p) : "memory");
++}
++
+ static void qualificationDisplay(const PianoGpuQualificationDisplay *evidence) {
+     uint32_t enabled=0;
+     if(!PE_parse_boot_argn("piano-gpu-r3b",&enabled,sizeof enabled) || enabled!=1)return;
+-    IOService *gpu=IOService::copyMatchingService(IOService::serviceMatching("PianoA830"));
++    IOService *gpu=nullptr;
+     if(!gpu)return;
+     gpu->callPlatformFunction("piano-gpu-qualification-display",false,const_cast<PianoGpuQualificationDisplay *>(evidence),nullptr,nullptr,nullptr);
+     gpu->release();
+@@ -329,6 +357,7 @@
+     IOReturn swap_wait(IOMobileFramebufferUserClient *, unsigned int, unsigned int, unsigned int) override;
+     IOReturn swap_start(unsigned int *, IOUserClient *) override;
+     IOReturn swap_submit(IOMFBSwapRec *, IOUserClient *, unsigned int *) override;
++    IOReturn rotate_surface(unsigned int, unsigned int, unsigned int) override;   // Y700 (K5g): observed only
+     IOReturn verify_swap(IOMFBSwapIORequest *) override;
+     IOReturn swap_layer_map(IOMFBSwapIORequest *, unsigned int) override;
+     IOReturn surface_layer_map(IOMFB::AP::DisplayedData *, unsigned int, IOSurface *) override;
+@@ -384,6 +413,9 @@
+     struct BandResult;
+     struct BandWork;
+     static void copyBandThreadMain(void *, wait_result_t);
++    void y700Account(const gopcompose::Plan &, bool refresh, bool aborted, uint64_t ns, const BandResult *, unsigned bands);   // Y700 (D1)
++    void y700Bench(const char *when);
++    void y700ResetSegments();
+     void composeBand(const gopcompose::RowSource &, const gopcompose::RowSource &, bool, bool, const gopcompose::Overlay &,
+                      const Rect &, const Rect &, const Job &, BandResult *, IOLock *, uint32_t *);
+     const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *, bool *cached);
+@@ -458,6 +490,8 @@
+         uint64_t readNs = 0, convertNs = 0, writeNs = 0;
+         bool sample = false, thumb = false;
+         bool aborted = false;
++        int32_t lastRow = -1;   // Y700 (G2, desk4f): the last row this band wrote (-1: none), for the cut-copy line
++        uint64_t written = 0;   // Y700 (D1): bytes this band stored into the framebuffer
+     };
+     uint64_t fLastLitPerMille, fLastMean, fLastCenter;
+     // The boot-time timeline (docs/boot-time.md section 10): the uptime of WindowServer's first frame and of the first frame copied
+@@ -523,6 +557,21 @@
+     volatile bool fUnfinished;        // copy thread -> work loop: a swap's job was left undrawn (its fence had not passed): retry
+     volatile uint64_t fAbortSerial;   // work loop -> copy thread: the refresh with this serial stops at its next row
+     uint64_t fUnfinishedJobs, fRetries, fRefreshAborts;
++    uint64_t fParallelAborts = 0;     // Y700 (G2, desk4f): refreshes cut short while more than one band copied (rows left stale)
++    uint32_t fParallelAbortLogs = 0;
++    // Y700 (D1, docs/status/d1.md): the copy display's measurements and its options. All off but the stats line unless asked for.
++    y700disp::Window fY700Win = {};     // copy thread: the stats window (y700-dstat=S, default 10 s, 0: no line)
++    uint32_t fY700StatS = 10;
++    uint32_t fY700Mt = 0;               // y700-dmt=N (2..6): N bands, only for a job the GPU display hold covered; any other job one
++    uint32_t fY700Dirty = 0;            // y700-ddirty=1: whole-row compositions write only the 256-pixel row segments that changed
++    uint32_t fY700Fb = 0;               // y700-dfb=1: the framebuffer mapped cacheable, every written span cleaned to the PoC (DC CVAC)
++    uint32_t fY700Bench = 0;            // y700-dbench=S: one measurement run (1: in start(); S > 1: in the copy thread at uptime S s)
++    bool fY700BenchDone = false;
++    bool fY700HoldCovered = false;      // copy thread -> compose: the job's GPU work waited for through the display hold, all retired
++    uint64_t *fY700Hashes = nullptr;    // y700-ddirty: per row and segment the hash of what the panel shows (0: not known)
++    uint32_t fY700Segs = 0;
++    volatile uint8_t fY700WriteMode = 0;   // per composition, read by its bands: 0 write, 1 compare, 2 write all and record, 3 write, forget
++    uint64_t fY700ForceNext = 0;        // mach time: the next whole-row composition writes every segment (a hash miss lasts at most 10 s)
+     uint64_t fDeferred, fDeferNs, fDeferMaxNs, fDeferStart;
+     uint64_t fCursorJobs, fCursorNs, fCursorMaxNs, fCursorForced;
+     int32_t fCursorX, fCursorY;       // copy thread: where the cursor was drawn last (its layer origin)
+@@ -572,6 +621,11 @@
+     bool fVblIdleStop, fVblIdle;
+     uint64_t fIdleStops, fTickRuns, fReportNext, fReportStart;
+     uint32_t fStatusLog;
++    // Y700 (K4, desk2): native-gop-display-sample=0 reads the panel back (every 4th pixel of every 4th row: 361,760 uncached loads at
++    // 1904x3040) only until the first lit frame has been seen and for thumbnails, not after every new frame. 1 (default): as before,
++    // after every whole composition of a new frame (not after refresh copies) and for thumbnails. With 0 the status line's "last
++    // frame ... non-black, mean, centre" stays at the last sampled frame.
++    uint32_t fSampleEvery = 1;
+     uint64_t fPresented = 0, fPresentedContent = 0, fPresentedFlips = 0, fPresentedCopies = 0;
+     // Damage copies (native-gop-display-damage, default 1, 2026-11-12; docs/drivers/native-gop-display.md §5c): a new frame whose
+     // swap carries a dirty region (kSwapDirtyRegion) and whose GPU work was fence-covered recomposes only that region and the cursor's
+@@ -668,6 +722,7 @@
+     uint64_t fReadOnlyPrepares = 0, fMapFailures = 0;
+     uint64_t fRefreshSkipped, fInvalidateNs, fInvalidates;
+     bool ensureGpu();
++    bool fCachedGpuRefused = false;   // Y700 (M1): logged once, copy bit 1 refused for GPU-written surfaces (surfaceBytes)
+     bool gpuFence(uint32_t *fence, uint32_t *retiredOut = nullptr);
+     bool gpuHoldSnapshot(DisplayHoldSnapshot *out);
+     IOReturn waitGpuHold(uint64_t watermark, DisplayHoldWaitResult *out);
+@@ -857,45 +912,61 @@
+     return IOMobileFramebufferLegacy::probe(provider, score);
+ }
+ 
+-// The boot framebuffer: PE_state.video (DarwinBoot's boot_args Video, the GOP). The ADT node may describe it too (framebuffer-*):
+-// a mismatch is logged, and the ADT's description stands in only when the platform has no console info at all.
++// Y700: the driver writes to this address, so it starts only when the loader's boot_args (PE_state.video) and the device tree's
++// display node name the same framebuffer, and on the tablet only for the panel as it is known. Only the emulator's node may leave the
++// address out (0): its firmware chooses one at every start. The panel's own size never gets that exception.
+ bool NativeGopDisplay::readFramebuffer()
+ {
+     IORegistryEntry *node = adtNode(getProvider());
+-    uint64_t base = 0, width = 0, height = 0, stride = 0, size = 0;
+-    const bool described = adtNumber(node, "framebuffer-base", &base) && adtNumber(node, "framebuffer-width", &width) &&
+-                           adtNumber(node, "framebuffer-height", &height) && adtNumber(node, "framebuffer-stride", &stride);
+-    adtNumber(node, "framebuffer-size", &size);
+-    memset(&fVideo, 0, sizeof(fVideo));
+-    if (getPlatform()->getConsoleInfo(&fVideo) == kIOReturnSuccess && fVideo.v_baseAddr) {
+-        fVideoPhys = fVideo.v_baseAddr & ~3UL;
+-        GOPLOG("boot framebuffer %#llx %lux%lu row %lu depth %lu\n", fVideoPhys, fVideo.v_width, fVideo.v_height,
+-              fVideo.v_rowBytes, fVideo.v_depth);
+-        if (described && (base != fVideoPhys || width != fVideo.v_width || height != fVideo.v_height || stride != fVideo.v_rowBytes))
+-            GOPLOG("the ADT describes %#llx %llux%llu row %llu instead; the boot framebuffer stands\n", base, width,
+-                  height, stride);
+-    } else if (described) {
+-        GOPLOG("no console info; the ADT's framebuffer %#llx %llux%llu row %llu\n", base, width, height, stride);
+-        fVideoPhys = base;
+-        fVideo.v_baseAddr = base;
+-        fVideo.v_width = width;
+-        fVideo.v_height = height;
+-        fVideo.v_rowBytes = stride;
+-        fVideo.v_depth = 32;
+-    } else {
+-        GOPLOG("no boot framebuffer (no console info, no ADT framebuffer-* description)\n");
++    uint64_t base = 0, width = 0, height = 0, row = 0, size = 0;
++    if (!adtNumber(node, "framebuffer-base", &base) || !adtNumber(node, "framebuffer-width", &width) ||
++        !adtNumber(node, "framebuffer-height", &height) || !adtNumber(node, "framebuffer-stride", &row) ||
++        !adtNumber(node, "framebuffer-size", &size)) {
++        GOPLOG("refused: the device tree does not describe the framebuffer\n");
+         return false;
+     }
+-    if (fVideo.v_depth != 32 || !fVideo.v_width || !fVideo.v_height || fVideo.v_width > 16384 || fVideo.v_height > 16384 ||
+-        fVideo.v_rowBytes < fVideo.v_width * 4) {
+-        GOPLOG("unusable framebuffer: depth %lu, %lux%lu row %lu (needs 32-bit linear)\n", fVideo.v_depth,
+-              fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes);
++    memset(&fVideo, 0, sizeof(fVideo));
++    if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr) {
++        GOPLOG("refused: the loader passed no framebuffer\n");
+         return false;
+     }
+-    if (size && fVideo.v_rowBytes * fVideo.v_height > size)
+-        GOPLOG("the framebuffer (%lu bytes) is larger than the ADT's region (%llu bytes)\n",
+-              fVideo.v_rowBytes * fVideo.v_height, size);
+-    return true;
++    fVideoPhys = fVideo.v_baseAddr & ~3UL;
++    GOPLOG("boot framebuffer %#llx %lux%lu row %lu depth %lu\n", fVideoPhys, fVideo.v_width, fVideo.v_height, fVideo.v_rowBytes,
++           fVideo.v_depth);
++    // For tests/display.sh: the loader does not start a kernel whose device tree names another screen, so the test makes the wrong number here.
++    // The result is still compared with what the loader passed, so the argument can only make the driver refuse.
++    char wrong[8] = "";
++    if (PE_parse_boot_arg_str("native-gop-display-wrong", wrong, sizeof(wrong))) {
++        if (!strcmp(wrong, "address"))
++            base = fVideoPhys + 4096;
++        else if (!strcmp(wrong, "size"))
++            height = fVideo.v_height - 8;
++        else if (!strcmp(wrong, "row"))
++            row = fVideo.v_rowBytes + 64;
++        else
++            size = 0;
++    }
++    const bool panel = base == kPanelBase || fVideoPhys == kPanelBase || (width == kPanelWidth && height == kPanelHeight) ||
++                       (fVideo.v_width == kPanelWidth && fVideo.v_height == kPanelHeight);
++    const char *why = nullptr;
++    if (panel && (base != kPanelBase || width != kPanelWidth || height != kPanelHeight || row != kPanelRow))
++        why = "the device tree does not describe the tablet's panel";
++    else if (!width || !height || width > 16384 || height > 16384 || row != width * 4)
++        why = "the device tree's size or row is not 4 bytes a pixel without a gap";
++    else if (size < row * height)
++        why = "the device tree's region is smaller than the picture";
++    else if (base && base != fVideoPhys)
++        why = "another address than in the device tree";
++    else if (fVideo.v_width != width || fVideo.v_height != height)
++        why = "another size than in the device tree";
++    else if (fVideo.v_rowBytes != row)
++        why = "another row than in the device tree";
++    else if (fVideo.v_depth != 32)
++        why = "not 32 bits a pixel";
++    if (!why)
++        return true;
++    GOPLOG("refused: %s (it says %#llx %llux%llu row %llu, region %llu bytes)\n", why, base, width, height, row, size);
++    return false;
+ }
+ 
+ // Eight vertical bars, white yellow cyan green magenta red blue black (boot-arg native-gop-display-bars=1): the channel order checks.
+@@ -915,6 +986,9 @@
+     setProperty("frames-shown", uint64_t(0), 64);
+     setProperty("frames-shown-definition", "distinct content: DPU target latched or completed framebuffer copy; not full panel scan");
+     fStatusLog = 0;
++    PE_parse_boot_argn("native-gop-display-sample", &fSampleEvery, sizeof(fSampleEvery));
++    if (fSampleEvery > 1)
++        fSampleEvery = 1;
+     PE_parse_boot_argn("native-gop-display-status", &fStatusLog, sizeof(fStatusLog));
+     IORegistryEntry *node = adtNode(provider);
+     GOPLOG("start on %s (ADT %s)\n", provider->getName(), node ? node->getName() : "?");
+@@ -992,6 +1066,16 @@
+     PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
+     if (fCopyThreads < 1 || fCopyThreads > 6)
+         fCopyThreads = 6;
++    // Y700 (D1): the stats line, the gated parallel copy, the dirty segments, the framebuffer's cacheability, the measurement run.
++    PE_parse_boot_argn("y700-dstat", &fY700StatS, sizeof(fY700StatS));
++    PE_parse_boot_argn("y700-dmt", &fY700Mt, sizeof(fY700Mt));
++    if (fY700Mt < 2 || fY700Mt > 6)
++        fY700Mt = 0;
++    PE_parse_boot_argn("y700-ddirty", &fY700Dirty, sizeof(fY700Dirty));
++    fY700Dirty = fY700Dirty == 1;
++    PE_parse_boot_argn("y700-dfb", &fY700Fb, sizeof(fY700Fb));
++    fY700Fb = fY700Fb == 1 && !fExternal;
++    PE_parse_boot_argn("y700-dbench", &fY700Bench, sizeof(fY700Bench));
+     if (!fExternal) {
+         __atomic_store_n(&gCopyThreads, fCopyThreads, __ATOMIC_RELEASE);
+         registerNativeGopCopyThreadsSysctl();
+@@ -1139,7 +1223,16 @@
+         IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress(fVideoPhys, fVideo.v_rowBytes * fVideo.v_height,
+                                                                              kIODirectionInOut);
+         if (memory) {
+-            fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++            if (fY700Fb) {   // Y700 (D1): y700-dfb=1, cacheable; refused: write-combined as always
++                fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapCopybackCache);
++                if (!fScanoutMap || (fScanoutMap->getMapOptions() & kIOMapCacheMask) != kIOMapCopybackCache) {
++                    OSSafeReleaseNULL(fScanoutMap);
++                    fY700Fb = 0;
++                    GOPLOG("Y700Display: a cacheable framebuffer mapping was refused (y700-dfb=1): write-combined\n");
++                }
++            }
++            if (!fScanoutMap)
++                fScanoutMap = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+             memory->release();
+         }
+         if (!fScanoutMap) {
+@@ -1147,7 +1240,12 @@
+             return false;
+         }
+         fScanout = reinterpret_cast<uint8_t *>(fScanoutMap->getVirtualAddress());
+-        GOPLOG("framebuffer mapped write-combined at %p (%lu bytes)\n", fScanout, fVideo.v_rowBytes * fVideo.v_height);
++        if (fY700Fb)
++            GOPLOG("framebuffer mapped cacheable at %p (%lu bytes): each written span cleaned to the PoC (y700-dfb=1)\n", fScanout,
++                   fVideo.v_rowBytes * fVideo.v_height);
++        else
++            GOPLOG("framebuffer mapped write-combined at %p (%lu bytes), map options %#x\n", fScanout, fVideo.v_rowBytes * fVideo.v_height,
++                   unsigned(fScanoutMap->getMapOptions() & kIOMapCacheMask));
+     }
+     // The panel until WindowServer's first frame (GopCompose.h startPlan): a verbose boot's text console keeps the framebuffer as it
+     // drew it (it repaints only what changes, so a colour under it stays around the text, crossed by lines: the bluish background of
+@@ -1163,6 +1261,7 @@
+     PE_parse_boot_argn("vc-text", &vcText, sizeof(vcText));
+     const bool textConsole = !fExternal && gopcompose::textConsole(fVideo.v_display, verbose != 0, vcText);
+     const gopcompose::StartPlan plan = gopcompose::startPlan(bars != 0, fillGiven, fillRgb, textConsole);
++    const uint64_t fillStart = mach_absolute_time();   // Y700 (D1): the fill's time, a first measure of stores into the framebuffer
+     if (plan.kind == gopcompose::StartFill::Bars) {
+         drawBars();
+     } else if (plan.kind != gopcompose::StartFill::Keep) {
+@@ -1188,6 +1287,33 @@
+         GOPLOG("framebuffer cleared to black\n");
+         break;
+     }
++    if (!fExternal) {   // Y700 (D1)
++        if (fY700Fb && plan.kind != gopcompose::StartFill::Keep)
++            cleanToPoC(fScanout, uint64_t(fVideo.v_rowBytes) * fVideo.v_height);
++        __asm__ volatile("dsb sy" ::: "memory");
++        uint64_t fillNs = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time() - fillStart, &fillNs);
++        if (fY700Dirty) {
++            fY700Segs = y700disp::segments(uint32_t(fVideo.v_width));
++            const uint64_t bytes = uint64_t(fY700Segs) * fVideo.v_height * sizeof(uint64_t);
++            fY700Hashes = static_cast<uint64_t *>(IOMalloc(bytes));
++            if (fY700Hashes)
++                bzero(fY700Hashes, bytes);
++            else
++                GOPLOG("Y700Display: no memory for the segment table (%llu bytes): dirty segments off\n", bytes);
++        }
++        char benchText[24] = "off";
++        if (fY700Bench == 1)
++            strlcpy(benchText, "at start", sizeof benchText);
++        else if (fY700Bench)
++            snprintf(benchText, sizeof benchText, "at %u s", fY700Bench);
++        GOPLOG("Y700Display: %s framebuffer, %s in %llu us; stats every %u s; bands: %s %u; writes: %s; bench %s\n",
++               fY700Fb ? "cacheable" : "write-combined", plan.kind == gopcompose::StartFill::Keep ? "not filled" : "filled", fillNs / 1000,
++               fY700StatS, fY700Mt ? "y700-dmt (held frames)" : "copy-threads", fY700Mt ? fY700Mt : fCopyThreads,
++               fY700Hashes ? "dirty segments" : "every pixel", benchText);
++        if (fY700Bench == 1)
++            y700Bench("start");
++    }
+     unsigned shot = 0;
+     fShotEnabled = !fExternal && PE_parse_boot_argn("native-gop-display-shot", &shot, sizeof shot) && shot == 1;
+     unsigned snapshot = 0;
+@@ -1213,6 +1339,9 @@
+         OSSafeReleaseNULL(fScanoutMap);
+         OSSafeReleaseNULL(fRamSurface);
+         fScanout = nullptr;
++        if (fY700Hashes)   // Y700 (D1, Codex P2)
++            IOFree(fY700Hashes, uint64_t(fY700Segs) * fVideo.v_height * sizeof(uint64_t));
++        fY700Hashes = nullptr;
+         if (fExternal)
+             provider->setProperty("DisplayPortCount", 1ULL, 32);
+         return false;
+@@ -1227,6 +1356,9 @@
+         OSSafeReleaseNULL(fScanoutMap);
+         OSSafeReleaseNULL(fRamSurface);
+         fScanout = nullptr;
++        if (fY700Hashes)   // Y700 (D1, Codex P2)
++            IOFree(fY700Hashes, uint64_t(fY700Segs) * fVideo.v_height * sizeof(uint64_t));
++        fY700Hashes = nullptr;
+         if (fExternal)
+             provider->setProperty("DisplayPortCount", 1ULL, 32);
+         return false;
+@@ -1291,6 +1423,9 @@
+     fRow = nullptr;
+     fLine = nullptr;
+     fOverlayRow = nullptr;
++    if (fY700Hashes)   // Y700 (D1)
++        IOFree(fY700Hashes, uint64_t(fY700Segs) * fVideo.v_height * sizeof(uint64_t));
++    fY700Hashes = nullptr;
+     if (fThumbLuma)
+         IOFree(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
+     if (fThumbCount)
+@@ -1651,8 +1786,9 @@
+             GOPSTATUS("%llu refresh copies not needed (their frame's fence wait saw the GPU done)\n", fRefreshSkipped);
+         if (fUnfinishedJobs || fRetries || fRefreshAborts)
+             GOPSTATUS("%llu jobs left undrawn (the GPU had not finished their frame within %u ms: the previous one stayed), %llu tick "
+-                  "retries, %llu refresh copies cut short by a swap\n", fUnfinishedJobs, fGpuFenceWaitMs, fRetries, fRefreshAborts);
+-        fUnfinishedJobs = fRetries = fRefreshAborts = 0;
++                  "retries, %llu refresh copies cut short by a swap (%llu of them with parallel bands)\n", fUnfinishedJobs, fGpuFenceWaitMs,
++                  fRetries, fRefreshAborts, fParallelAborts);
++        fUnfinishedJobs = fRetries = fRefreshAborts = fParallelAborts = 0;
+         fCursorJobs = fCursorNs = fCursorMaxNs = fDeferred = fDeferNs = fDeferMaxNs = fBehind = 0;
+         if (fFenceWaits)
+             GOPSTATUS("%llu swaps from submit to programmed mean %llu us max %llu us\n", fFenceWaits,
+@@ -2119,6 +2255,25 @@
+ 
+ // Diagnostic: when each swap arrives. The family holds a swap until its surfaces' fences have passed (swap_apply_fences_gated), so
+ // submit -> programmed is how long the swap waited for its renderer.
++// Y700 (K5g): the framebuffer interface's only rotation call (IOMobileFramebufferUserClient::s_rotate_surface, three scalars;
++// IOMobileFramebufferAP forwards it to DCP). The family's Legacy answer, kIOReturnUnsupported, stays the answer, so WindowServer keeps
++// rotating in software as now. The call is only recorded: "y700-rotate-surface" = {calls, a, b, c} (four u32) and the first eight
++// logged, to learn on the tablet whether WindowServer calls it when the desktop rotates. Nothing reads it yet.
++static uint32_t gRotateSurfaceCalls;
++IOReturn NativeGopDisplay::rotate_surface(unsigned int a, unsigned int b, unsigned int c)
++{
++    const IOReturn ret = IOMobileFramebufferLegacy::rotate_surface(a, b, c);
++    const uint32_t n = __atomic_add_fetch(&gRotateSurfaceCalls, 1u, __ATOMIC_RELAXED);
++    if (n <= 8)
++        GOPLOG("rotate_surface(%u, %u, %u), call %u: 0x%x\n", a, b, c, n, ret);
++    const uint32_t v[4] = {n, a, b, c};
++    if (OSData *d = OSData::withBytes(v, sizeof v)) {
++        setProperty("y700-rotate-surface", d);
++        d->release();
++    }
++    return ret;
++}
++
+ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, unsigned int *out)
+ {
+     uint32_t recSwapID = 0;
+@@ -2242,7 +2397,7 @@
+         nanoseconds_to_absolutetime(1000000000ull, &second);
+         fDpuSlicesLookupNext = t + second;
+     }
+-    OSDictionary *match = IOService::serviceMatching("PianoDpu");
++    OSDictionary *match = otherDriver("PianoDpu");
+     IOService *dpu = match ? IOService::copyMatchingService(match) : nullptr;
+     OSSafeReleaseNULL(match);
+     if (!dpu)
+@@ -2297,7 +2452,7 @@
+     if (fixed == fSwapNitsLast)
+         return;
+     if (!fBacklight) {
+-        OSDictionary *match = IOService::serviceMatching("ErhaiBacklight");
++        OSDictionary *match = otherDriver("ErhaiBacklight");
+         IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
+         if (match)
+             match->release();
+@@ -2321,7 +2476,7 @@
+ void NativeGopDisplay::backlightCallout(bool on)
+ {
+     if (!fBacklight) {
+-        OSDictionary *match = IOService::serviceMatching("ErhaiBacklight");
++        OSDictionary *match = otherDriver("ErhaiBacklight");
+         IOService *backlight = match ? IOService::copyMatchingService(match) : nullptr;
+         if (match)
+             match->release();
+@@ -2343,6 +2498,7 @@
+ {
+     void *const enable = reinterpret_cast<void *>(uintptr_t(on));
+     if (on) {
++        y700ResetSegments();   // Y700 (D1): whatever the panel shows now, the next whole composition writes it all
+         if (fPanelNeedsWake) {
+             fPanelNeedsWake = false;
+             IOService *dpu = dpuService(true);
+@@ -2365,7 +2521,7 @@
+     if (fPanelBacklightOnly)
+         return;   // the display gate has already queued the backlight blank
+     IOService *dpu = dpuService(true);
+-    IOService *backlight = pianobacklight::service();
++    IOService *backlight = nullptr;
+     if (!dpu || !backlight || !fBacklightCallout || backlight->callPlatformFunction(
+             pianobacklight::kFunctionDisplay, false, nullptr, reinterpret_cast<void *>(system), reinterpret_cast<void *>(api),
+             this) != kIOReturnSuccess) {
+@@ -2374,7 +2530,7 @@
+     }
+     if (fPanelWantsTouch) {
+         if (!fPanelTouch) {
+-            OSDictionary *match = IOService::serviceMatching(pianotouch::kServiceClass);
++            OSDictionary *match = otherDriver(pianotouch::kServiceClass);
+             fPanelTouch = match ? IOService::copyMatchingService(match) : nullptr;
+             OSSafeReleaseNULL(match);
+         }
+@@ -2476,13 +2632,15 @@
+         layers.surface[1] = nullptr;
+     }
+     DisplayHoldSnapshot holdSnap{};
+-    const bool hasHold = gpuHoldSnapshot(&holdSnap) && holdSnap.watermark != 0;
++    const bool holdKnown = gpuHoldSnapshot(&holdSnap);   // Y700 (D1): answered, also when no hold is open (watermark 0)
++    const bool hasHold = holdKnown && holdSnap.watermark != 0;
+     uint32_t fence = 0, retired = 0;
+     const bool fenced = !hasHold && gpuFence(&fence, &retired);
+     gopcompose::LayerChange change;
+     Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
+     if (hasHold)
+         job.holdWatermark = holdSnap.watermark;
++    job.holdKnown = holdKnown;
+     erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
+     if (fenced && job.kind != Job::kNone && static_cast<int32_t>(retired - fence) < 0)
+         armGpuFenceDeadline(fence);
+@@ -2572,7 +2730,7 @@
+         uint64_t second = 0;
+         nanoseconds_to_absolutetime(1000000000ull, &second);
+         fDpuLookupNext = now + second;
+-        OSDictionary *match = IOService::serviceMatching(kPianoDpuServiceClass);
++        OSDictionary *match = otherDriver(kPianoDpuServiceClass);
+         IOService *dpu = match ? IOService::copyMatchingService(match) : nullptr;
+         OSSafeReleaseNULL(match);
+         if (!dpu)
+@@ -2895,6 +3053,9 @@
+     if (!*flipped && plan.count && compose(plan, job, base, cursor, o, onPanel, &copied)) {   // a refresh a swap cut short
+         fRefreshAborts++;
+         gopcompose::abortedJob(fPanel, plan, onPanel);
++        // Y700 (G2, desk4f): abortedJob takes the rows already on the panel to be the same frame. A cut copy may have left rows that were
++        // not (after the display was dark, or a frame that was itself cut): the next job composes the whole panel (planJob, !current).
++        fPanel.current = false;
+         return;
+     }
+     if (fAuditFailedNow) {   // the region left out a pixel that changed: damage off, the whole panel now
+@@ -2961,7 +3122,7 @@
+         uint64_t second = 0;
+         nanoseconds_to_absolutetime(1000000000ull, &second);
+         fGpuLookupNext = now + second;
+-        OSDictionary *match = IOService::serviceMatching("PianoA830");
++        OSDictionary *match = gpuFenceDriver();
+         IOService *gpu = match ? IOService::copyMatchingService(match) : nullptr;
+         if (match)
+             match->release();
+@@ -3132,6 +3293,12 @@
+             if (waited > fWakeMaxNs)
+                 fWakeMaxNs = waited;
+         }
++        if (fY700Bench > 1 && !fY700BenchDone) {   // Y700 (D1, y700-dbench=S): once, between jobs, from uptime S s
++            uint64_t upNs = 0;
++            absolutetime_to_nanoseconds(mach_absolute_time(), &upNs);
++            if (upNs >= uint64_t(fY700Bench) * 1000000000ull)
++                y700Bench("copy thread");
++        }
+         if (fCopyAB) {   // native-gop-display-copy-ab: the read mode the work loop asked for, from this job on
+             const uint32_t wanted = __atomic_load_n(&fCopyModeWanted, __ATOMIC_ACQUIRE);
+             if (wanted != fCopyMode) {
+@@ -3187,6 +3354,8 @@
+         bool flipped = false;
+         if (fShotEnabled)
+             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
++        // Y700 (D1, y700-dmt): the frame is known to be drawn, so its rows may be read out of order
++        fY700HoldCovered = fY700Mt && y700disp::parallelAllowed(job.holdKnown, covered, job.fenced, !job.fenced || gpuRetired(job.fence));
+         runJob(job, retired, covered, &flipped);
+         if (fShotEnabled)
+             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
+@@ -3217,8 +3386,12 @@
+     SurfaceMap *slot = &fSurfaceMaps[0];
+     for (SurfaceMap &entry : fSurfaceMaps) {
+         if (entry.surface == surface && entry.map->getMemoryDescriptor() == memory) {
+-            entry.used = ++fSurfaceMapClock;
+             *cached = (entry.map->getMapOptions() & kIOMapCacheMask) == kIOMapCopybackCache;
++            if (*cached && ensureGpu()) {   // Y700 (M1): mapped cacheable before the GPU partner appeared: mapped again below, uncached
++                slot = &entry;
++                break;
++            }
++            entry.used = ++fSurfaceMapClock;
+             return reinterpret_cast<const uint8_t *>(entry.map->getVirtualAddress());
+         }
+         if (entry.used < slot->used)
+@@ -3238,7 +3411,19 @@
+         GOPLOG("a %llux%llu surface's memory is prepared read-only by another holder: read through a read-only prepare (%llu so far)\n",
+               ioSurfaceWidth(surface), ioSurfaceHeight(surface), fReadOnlyPrepares);
+     IOMemoryMap *map = nullptr;
+-    if (fCopyMode & kCopyCachedRead) {   // native-gop-display-copy bit 1: cacheable, invalidated before each read (compose)
++    // Y700 (M1, desk-6): no cacheable view of a surface the GPU writes. A cached read needs the CPU's lines invalidated after the GPU
++    // wrote, and the only invalidate that never writes back, DC IVAC, is executed as DC CIVAC at EL1 while the hypervisor's stage 2 is
++    // on (HCR_EL2.VM == 1: Gunyah runs this kernel so). DC CIVAC writes any dirty line of the surface back over what the GPU rendered
++    // (black or stale blocks: desk3 with copy=2), and Y700A830 cleans an imported surface only once, when the GPU maps it. So with a
++    // GPU fence partner the surfaces are read uncached (the default copy mode's path, measured faster on desk3: about 965 us against
++    // 3011 us). Without one (NativeSoftGpu: the CPU wrote the surface, its own lines are current) copy bit 1 is reference A's.
++    const bool gpuWritten = (fCopyMode & kCopyCachedRead) && ensureGpu();
++    if (gpuWritten && !fCachedGpuRefused) {
++        fCachedGpuRefused = true;
++        GOPLOG("copy mode bit 1 asked for, but a GPU writes these surfaces: they are read uncached (DC IVAC acts as DC CIVAC under "
++               "stage 2)\n");
++    }
++    if ((fCopyMode & kCopyCachedRead) && !gpuWritten) {   // native-gop-display-copy bit 1: cacheable, invalidated before each read (compose)
+         map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+         if (!map && !fCachedMapRefused) {
+             fCachedMapRefused = true;
+@@ -3353,7 +3538,7 @@
+     size_t pixelBytes = 0;
+     GopShotRead read{display, req, {}, diagnose ? &pixelBytes : nullptr};
+     PianoDpuScanoutRequest request{shotRead, &read, 0, false};
+-    OSDictionary *match = IOService::serviceMatching(kPianoDpuServiceClass);
++    OSDictionary *match = otherDriver(kPianoDpuServiceClass);
+     IOService *dpu = match ? IOService::copyMatchingService(match) : nullptr;
+     OSSafeReleaseNULL(match);
+     const IOReturn result = dpu ? dpu->callPlatformFunction(kPianoDpuScanoutFunction, false, &request,
+@@ -3628,7 +3813,25 @@
+         absolutetime_to_nanoseconds(now - mark, &ns);
+         result->convertNs += ns;
+         mark = now;
+-        memcpy(fScanout + uint64_t(y) * fVideo.v_rowBytes + uint64_t(r.x) * 4, line + r.x, static_cast<size_t>(r.w) * 4);
++        // Y700 (D1): the row into the panel. Modes (compose sets fY700WriteMode before the bands start): 1/2 whole rows against the
++        // segment table (2: every segment, recorded); otherwise written, and with a table its segments forgotten. y700-dfb=1 cleans
++        // what was stored.
++        uint8_t *panelRow = fScanout + uint64_t(y) * fVideo.v_rowBytes;
++        const uint8_t mode = fY700WriteMode;
++        auto store = [&](uint64_t at, const uint32_t *from, uint64_t bytes) {
++            memcpy(panelRow + at, from, bytes);
++            if (fY700Fb)
++                cleanToPoC(panelRow + at, bytes);
++        };
++        if ((mode == 1 || mode == 2) && fY700Hashes && r.x == 0 && uint64_t(r.w) == fVideo.v_width) {
++            result->written += y700disp::writeRowDirty(line, fY700Hashes + uint64_t(y) * fY700Segs, uint32_t(r.w), mode == 2, store);
++        } else {
++            store(uint64_t(r.x) * 4, line + r.x, static_cast<uint64_t>(r.w) * 4);
++            result->written += uint64_t(r.w) * 4;
++            if (fY700Hashes && mode != 3)   // mode 3: compose forgets the plan's segments once the bands joined (they may share a row)
++                y700disp::forgetSegments(fY700Hashes + uint64_t(y) * fY700Segs, r.x, r.right(), uint32_t(fVideo.v_width));
++        }
++        result->lastRow = y;
+         now = mach_absolute_time();
+         absolutetime_to_nanoseconds(now - mark, &ns);
+         result->writeNs += ns;
+@@ -3740,13 +3943,44 @@
+         bzero(fThumbLuma, kThumbCols * kThumbRows * sizeof(uint32_t));
+         bzero(fThumbCount, kThumbCols * kThumbRows * sizeof(uint32_t));
+     }
+-    const bool sample = full && (!refresh || thumb);
++    const bool sample = full && (thumb || (!refresh && (fSampleEvery || !fFirstLitLogged)));
+     const uint64_t width = fVideo.v_width, height = fVideo.v_height;
+     const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
+     bool aborted = false;
+     unsigned workerCount = __atomic_load_n(&gCopyThreads, __ATOMIC_ACQUIRE);
+     if (workerCount < 1 || workerCount > 6)
+         workerCount = 4;
++    // Y700 (D1, y700-dmt=N): several bands only for a job whose GPU work the display hold showed retired (copyLoop). Bands start at
++    // rows 0, H/N, 2H/N... at once: a frame still being drawn (resolved top to bottom) has their first rows read before the GPU
++    // wrote them, which is the striping of desk4/desk4d (docs/status/d1.md). One band reads top to bottom, behind the GPU.
++    // Codex P1: "one band" means every rectangle of the plan on this thread, one after the other (a cursor or damage plan has up to three).
++    bool y700Serial = false;
++    if (fY700Mt) {
++        if (!fY700Win.startAbs)
++            fY700Win.reset(mach_absolute_time());
++        workerCount = fY700HoldCovered ? fY700Mt : 1;
++        y700Serial = !fY700HoldCovered;
++        ++*(fY700HoldCovered ? &fY700Win.parallel : &fY700Win.serial);
++    }
++    // Y700 (D1, y700-ddirty=1): how the bands write. Whole-row plans compare with the segment table (every 10 s all written and
++    // recorded, so a missed change lasts at most that long); other plans (cursor, damage) write and forget their segments.
++    {
++        uint8_t mode = 0;
++        if (fY700Hashes) {
++            bool rows = !scaled;
++            for (unsigned i = 0; i < plan.count; i++)
++                rows = rows && plan.rect[i].x == 0 && uint64_t(plan.rect[i].w) == width;
++            mode = 3;
++            if (rows) {
++                mode = full && mach_absolute_time() >= fY700ForceNext ? 2 : 1;   // the deadline moves once such a pass completed
++            }
++        }
++        fY700WriteMode = mode;
++    }
++    // Y700 (G2, desk4f): never more bands than works[] holds. A damage plan has up to three rectangles; three times six workers is 18,
++    // and the 17th and 18th bands (the last two slices of the third rectangle) were silently never composed.
++    if (plan.count && workerCount > 16 / plan.count)
++        workerCount = 16 / plan.count;
+     BandWork works[16] = {};
+     BandResult results[16] = {};
+     unsigned bandCount = 0;
+@@ -3778,7 +4012,7 @@
+         works[i].pending = &pending;
+         thread_t thread = nullptr;
+         bool started = false;
+-        if (bandLock) {
++        if (bandLock && !y700Serial) {
+             IOLockLock(bandLock);
+             ++pending;
+             started = kernel_thread_start(copyBandThreadMain, &works[i], &thread) == KERN_SUCCESS;
+@@ -3819,6 +4053,38 @@
+             stats.centre = result.stats.centre;
+         aborted |= result.aborted;
+     }
++    // Y700 (G2, desk4f): a refresh cut short while several bands copied leaves each band's lower part as it was: with six workers six
++    // stale stripes (the lock screen's black bands). Logged and counted; the caller has the next job compose the panel whole.
++    if (aborted && bandCount > 1) {
++        fParallelAborts++;
++        if (fParallelAbortLogs < 24) {
++            fParallelAbortLogs++;
++            char rows[16 * 24] = "";
++            size_t used = 0;
++            for (unsigned i = 0; i < bandCount && used < sizeof(rows) - 24; i++)
++                used += snprintf(rows + used, sizeof(rows) - used, " %d-%d:%d", works[i].rect.y, int32_t(works[i].rect.bottom()) - 1,
++                                 results[i].lastRow);
++            GOPLOG("parallel copy cut short: job %llu %s, %u rect(s), %u bands (rows first-last:last written)%s; the next job is composed whole\n",
++                   (unsigned long long)job.serial, refresh ? "refresh" : "frame", plan.count, bandCount, rows);
++        }
++    }
++    if (fY700Hashes && fY700WriteMode == 3) {   // Y700 (D1, Codex P1): the rectangles' segments forgotten here, after the bands joined
++        for (unsigned i = 0; i < plan.count; i++) {
++            const Rect &r = plan.rect[i];
++            for (int64_t y = gopcompose::max64(r.y, 0); y < gopcompose::min64(r.bottom(), int64_t(height)); y++)
++                y700disp::forgetSegments(fY700Hashes + uint64_t(y) * fY700Segs, r.x, r.right(), uint32_t(width));
++        }
++    }
++    if (fY700WriteMode == 2 && full && !aborted) {   // every segment written and recorded: the next such pass in 10 s
++        uint64_t tenSeconds = 0;
++        nanoseconds_to_absolutetime(10000000000ull, &tenSeconds);
++        fY700ForceNext = mach_absolute_time() + tenSeconds;
++    }
++    {   // Y700 (D1): the stats window
++        uint64_t y700Ns = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time() - began, &y700Ns);
++        y700Account(plan, refresh, aborted, y700Ns, results, bandCount);
++    }
+     if (sample && !aborted) {
+         // The workers have now written every row.  Read the completed panel rows so the
+         // statistic describes exactly what the framebuffer contains, independent of the
+@@ -3900,6 +4166,201 @@
+     return false;
+ }
+ 
++// Y700 (D1): the stats window. Called by compose for every composition (the copy thread); every y700-dstat seconds (default 10) one
++// line: the new frames, refresh copies, the cursor/damage compositions and the refresh copies a swap cut short; what was copied into
++// the framebuffer of what was composed (less with y700-ddirty=1); the wall time of the full-panel compositions (1 ms buckets, max
++// exact) and, per such copy, the bands' time reading the source and writing (and hashing) the panel; new frames a second; the share
++// of the window the copy thread spent composing. With y700-dmt: how many compositions got several bands.
++void NativeGopDisplay::y700Account(const gopcompose::Plan &plan, bool refresh, bool aborted, uint64_t ns, const BandResult *results,
++                                   unsigned bands)
++{
++    const uint64_t now = mach_absolute_time();
++    y700disp::Window &w = fY700Win;
++    if (!w.startAbs)
++        w.reset(now);
++    uint64_t written = 0, readNs = 0, writeNs = 0;
++    for (unsigned i = 0; i < bands; i++) {
++        written += results[i].written;
++        readNs += results[i].readNs;
++        writeNs += results[i].writeNs;
++    }
++    w.writtenBytes += written;
++    w.busyNs += ns;
++    if (aborted) {
++        w.aborted++;
++    } else {
++        w.composedBytes += uint64_t(gopcompose::planArea(plan)) * 4;
++        if (plan.full) {
++            ++*(refresh ? &w.refreshes : &w.frames);
++            w.hist.add(ns / 1000);
++            w.readNs += readNs;
++            w.writeNs += writeNs;
++        } else {
++            w.others++;
++            if (plan.damage && !refresh)
++                w.frames++;
++        }
++    }
++    if (!fY700StatS)
++        return;
++    uint64_t period = 0, windowNs = 0;
++    nanoseconds_to_absolutetime(uint64_t(fY700StatS) * 1000000000ull, &period);
++    if (now - w.startAbs < period)
++        return;
++    absolutetime_to_nanoseconds(now - w.startAbs, &windowNs);
++    const uint64_t ms = windowNs / 1000000 ? windowNs / 1000000 : 1, copies = w.hist.n ? w.hist.n : 1;
++    const uint64_t fps10 = uint64_t(w.frames) * 10000 / ms, maxUs = w.hist.maxUs;
++    char bandsText[48] = "";
++    if (fY700Mt)
++        snprintf(bandsText, sizeof bandsText, ", bands %u: %u/%u serial", fY700Mt, w.parallel, w.serial);
++    // one log line (at most 236 characters after the prefix, LogLine.h)
++    GOPLOG("Y700Display: %llu.%llu s: frames %u (+%u refresh, %u other, %u cut), copied %llu MB (of %llu), copy ms p50/p95/max "
++           "%llu/%llu/%llu.%llu (read %llu write %llu), fps %llu.%llu, busy %llu%%%s\n",
++           ms / 1000, ms % 1000 / 100, w.frames, w.refreshes, w.others, w.aborted, w.writtenBytes / 1000000, w.composedBytes / 1000000,
++           w.hist.percentileMs(50), w.hist.percentileMs(95), maxUs / 1000, maxUs % 1000 / 100, w.readNs / copies / 1000000,
++           w.writeNs / copies / 1000000, fps10 / 10, fps10 % 10, w.busyNs / 10000 / ms, bandsText);
++    w.reset(now);
++}
++
++// Y700 (D1): the segment table forgotten (the panel's content may have changed under it): the next whole-row composition writes all.
++void NativeGopDisplay::y700ResetSegments()
++{
++    if (fY700Hashes)
++        bzero(fY700Hashes, uint64_t(fY700Segs) * fVideo.v_height * sizeof(uint64_t));
++}
++
++// Y700 (D1, y700-dbench): one measurement of the copy's parts on this machine, with nothing else writing the panel (in start() before
++// the copy thread runs, or on the copy thread between jobs). The panel is read into a cached buffer (the framebuffer's read speed),
++// then composed back through composeBand from that buffer (cached source: the panel side alone): every pixel with one band; with
++// y700-ddirty the table recorded, then the same picture again (hashes only), then every pixel's lowest blue bit flipped (every segment
++// changed, not visible); with y700-dmt every pixel with N bands; last the picture as it was, recorded. The panel shows what it showed.
++void NativeGopDisplay::y700Bench(const char *when)
++{
++    fY700BenchDone = true;
++    if (!fScanout || fExternal || !ensureBuffers())
++        return;
++    const uint64_t width = fVideo.v_width, height = fVideo.v_height, row = fVideo.v_rowBytes, bytes = row * height, data = width * 4 * height;
++    auto *src = static_cast<uint8_t *>(IOMalloc(bytes));
++    if (!src) {
++        GOPLOG("Y700Display: bench (%s): no memory for a %llu-byte copy of the panel\n", when, bytes);
++        return;
++    }
++    auto since = [](uint64_t t0) {
++        uint64_t ns = 0;
++        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++        return ns ? ns : 1;
++    };
++    const uint64_t t0 = mach_absolute_time();
++    for (uint64_t y = 0; y < height; y++)
++        memcpy(src + y * row, fScanout + y * row, width * 4);
++    const uint64_t readNs = since(t0);
++    const gopcompose::RowSource source{src, row, uint32_t(width), uint32_t(height), gopcompose::kFormatBGRA};
++    const gopcompose::RowSource none{};
++    bool cut = false;
++    if (fShotEnabled)   // a screenshot taken meanwhile is not stable (Codex P2)
++        __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_ACQ_REL);
++    auto pass = [&](unsigned bands, uint8_t mode, uint64_t *written) -> uint64_t {
++        fY700WriteMode = mode;
++        BandWork works[6] = {};
++        BandResult results[6] = {};
++        const unsigned count = gopcopy::sliceCount(0, int32_t(height), bands < 1 ? 1 : bands > 6 ? 6 : bands);
++        IOLock *lock = count > 1 ? IOLockAlloc() : nullptr;
++        uint32_t pending = 0;
++        for (unsigned i = 0; i < count; i++) {
++            const gopcopy::RowSlice slice = gopcopy::sliceAt(0, int32_t(height), count, i);
++            works[i].owner = this;
++            works[i].base = &source;
++            works[i].cursor = &none;
++            works[i].haveBase = true;
++            works[i].rect = {0, slice.y0, int32_t(width), slice.y1 - slice.y0};
++            works[i].result = &results[i];
++            works[i].doneLock = lock;
++            works[i].pending = &pending;
++        }
++        const uint64_t t = mach_absolute_time();
++        for (unsigned i = 1; i < count; i++) {
++            thread_t thread = nullptr;
++            bool started = false;
++            if (lock) {
++                IOLockLock(lock);
++                ++pending;
++                started = kernel_thread_start(copyBandThreadMain, &works[i], &thread) == KERN_SUCCESS;
++                if (!started)
++                    --pending;
++                IOLockUnlock(lock);
++            }
++            if (started)
++                thread_deallocate(thread);
++            else
++                composeBand(source, none, true, false, works[i].overlay, works[i].onPanel, works[i].rect, works[i].job, &results[i], lock,
++                            &pending);
++        }
++        if (count)
++            composeBand(source, none, true, false, works[0].overlay, works[0].onPanel, works[0].rect, works[0].job, &results[0], lock,
++                        &pending);
++        if (lock) {
++            IOLockLock(lock);
++            while (pending)
++                IOLockSleep(lock, &pending, THREAD_UNINT);
++            IOLockUnlock(lock);
++            IOLockFree(lock);
++        }
++        const uint64_t ns = since(t);
++        *written = 0;
++        for (unsigned i = 0; i < count; i++) {
++            *written += results[i].written;
++            cut |= results[i].aborted;   // a band without its scratch memory composed nothing (Codex P1)
++        }
++        return ns;
++    };
++    auto flipBlue = [&]() {
++        for (uint64_t y = 0; y < height; y++) {
++            auto *p = reinterpret_cast<uint32_t *>(src + y * row);
++            for (uint64_t x = 0; x < width; x++)
++                p[x] ^= 1;
++        }
++    };
++    uint64_t wPlain = 0, wRecord = 0, wSame = 0, wChanged = 0, wMt = 0, wBack = 0;
++    const uint64_t plainNs = pass(1, 0, &wPlain);
++    const uint64_t recordNs = fY700Hashes ? pass(1, 2, &wRecord) : 0;
++    const uint64_t sameNs = fY700Hashes ? pass(1, 1, &wSame) : 0;
++    flipBlue();
++    const uint64_t changedNs = pass(1, fY700Hashes ? 1 : 0, &wChanged);
++    flipBlue();
++    const uint64_t mtNs = fY700Mt ? pass(fY700Mt, 0, &wMt) : 0;
++    const uint64_t backNs = pass(1, fY700Hashes ? 2 : 0, &wBack);
++    fY700WriteMode = 0;
++    if (cut) {   // some pass composed nothing: the picture back without composeBand (no allocation), the table forgotten
++        for (uint64_t y = 0; y < height; y++) {
++            memcpy(fScanout + y * row, src + y * row, width * 4);
++            if (fY700Fb)
++                cleanToPoC(fScanout + y * row, width * 4);
++        }
++        __asm__ volatile("dsb sy" ::: "memory");
++        y700ResetSegments();
++        GOPLOG("Y700Display: bench (%s): a band had no memory; the picture was put back row by row, the numbers below are not valid\n", when);
++    }
++    if (fShotEnabled)
++        __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
++    IOFree(src, bytes);
++    char dirty[128] = "", bands[48] = "";
++    if (fY700Hashes)
++        snprintf(dirty, sizeof dirty, "dirty: recorded %llu us, unchanged %llu us (%llu bytes written), all changed %llu us (%llu MB)",
++                 recordNs / 1000, sameNs / 1000, wSame, changedNs / 1000, wChanged / 1000000);
++    else
++        snprintf(dirty, sizeof dirty, "changed (every pixel) %llu us", changedNs / 1000);
++    if (fY700Mt)
++        snprintf(bands, sizeof bands, "; %u bands %llu us (%llu MB/s)", fY700Mt, mtNs / 1000, data * 1000 / mtNs);
++    GOPLOG("Y700Display: bench (%s, %s framebuffer %llux%llu): panel read %llu us (%llu MB/s); from a cached copy, one band %llu us "
++           "(%llu MB/s); restored %llu us\n", when, fY700Fb ? "cacheable" : "write-combined", width, height, readNs / 1000,
++           data * 1000 / readNs, plainNs / 1000, data * 1000 / plainNs, backNs / 1000);
++    GOPLOG("Y700Display: bench %s%s\n", dirty, bands);
++    (void)wPlain;
++    (void)wRecord;
++    (void)wMt;
++    (void)wBack;
++}
++
+ // After a frame composed from its damage (the copy thread, its surface still prepared): kAuditPoints panel pixels outside the plan's
+ // rectangles and the cursor's old and new ones (GopCompose.h auditPoints) must show what the new frame has there, since its dirty
+ // region said nothing changed there. Each point's base pixel is read and converted as compose() does and compared with the boot
+@@ -4281,8 +4742,11 @@
+ // gamma or color hardware (the family's defaults are unsupported, AppleParavirtDisplay accepts them).
+ IOReturn NativeGopDisplay::verify_swap(IOMFBSwapIORequest *)   // AppleParavirtDisplay returns 1 (IOMobileFramebufferLegacy: 0)
+ {
+-    if (!fSubmitted++)
+-        GOPLOG("first swap submitted\n");
++    if (!fSubmitted++) {   // who draws: tests/frame.py wants WindowServer
++        char name[33] = {};
++        proc_selfname(name, sizeof name);
++        GOPLOG("first swap submitted by pid %d %s\n", proc_selfpid(), name);
++    }
+     return 1;
+ }
+ IOReturn NativeGopDisplay::swap_layer_map(IOMFBSwapIORequest *, unsigned int) {return kIOReturnSuccess;}
+--- /dev/null
++++ b/NativeGopDisplay/Y700Display.h
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Y700 (D1): the copy display's own measurements and its dirty-segment writes (docs/status/d1.md). Plain C++ without the kernel, so that
++// tests/display_host.cpp runs the same code on a host. NativeGopDisplay.cpp (drivers/NativeGopDisplay.patch) uses it.
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace y700disp {
++
++// Copy times of the full-panel compositions of one stats window: 1 ms buckets (0..510 ms, the last one everything longer) and the
++// exact maximum. percentileMs is nearest-rank: the bucket (its lower edge, in ms) that holds the ceil(p% x n)-th shortest copy; the
++// overflow bucket answers the maximum.
++struct Histogram {
++  static constexpr unsigned kBuckets = 512;
++  uint32_t count[kBuckets];
++  uint32_t n;
++  uint64_t maxUs;
++  void reset() { memset(this, 0, sizeof *this); }
++  void add(uint64_t us)
++  {
++    uint64_t b = us / 1000;
++    if (b >= kBuckets - 1) b = kBuckets - 1;
++    count[b]++;
++    n++;
++    if (us > maxUs) maxUs = us;
++  }
++  uint64_t percentileMs(unsigned p) const
++  {
++    if (!n) return 0;
++    if (p > 100) p = 100;
++    uint64_t rank = (uint64_t(n) * p + 99) / 100;
++    if (!rank) rank = 1;
++    uint64_t seen = 0;
++    for (unsigned b = 0; b < kBuckets; b++) {
++      seen += count[b];
++      if (seen >= rank) return b == kBuckets - 1 ? maxUs / 1000 : b;
++    }
++    return maxUs / 1000;
++  }
++};
++
++// One stats window (the copy thread alone writes it).
++struct Window {
++  uint64_t startAbs;                  // mach_absolute_time of its start (0: not started)
++  uint32_t frames;                    // new frames composed whole or from their damage (fps counts these)
++  uint32_t refreshes;                 // refresh copies composed whole
++  uint32_t others;                    // cursor and damage compositions (not in the histogram)
++  uint32_t aborted;                   // refresh copies a swap cut short
++  uint32_t parallel, serial;          // y700-dmt: compositions given several bands / one band (no display-hold cover)
++  uint64_t composedBytes;             // what the compositions produced (pixels x 4)
++  uint64_t writtenBytes;              // what of it was written to the framebuffer (less with y700-ddirty)
++  uint64_t busyNs;                    // wall time of all compositions
++  uint64_t readNs, writeNs;           // full-panel compositions: thread time reading the source / writing (and hashing) the panel
++  Histogram hist;                     // wall time of the full-panel compositions
++  void reset(uint64_t now)
++  {
++    memset(this, 0, sizeof *this);
++    startAbs = now;
++  }
++};
++
++// The panel's rows cut into segments of kSegment pixels (1 KiB): 1904 = 7 x 256 + 112, so 8 a row.
++static constexpr uint32_t kSegment = 256;
++inline uint32_t segments(uint32_t width) { return (width + kSegment - 1) / kSegment; }
++
++// A 64-bit hash of a run of pixels (xxHash64's round on four lanes of 8-byte words, then its avalanche). 0 is never returned: a table
++// entry of 0 means "not known", which every hash differs from. A change inside one lane (one word, or words 32 bytes apart) always
++// changes the hash, since each round is a bijection of the lane; other changes collide with probability about 2^-64.
++inline uint64_t rotl(uint64_t x, unsigned r) { return (x << r) | (x >> (64 - r)); }
++inline uint64_t spanHash(const uint32_t *pixels, uint32_t count)
++{
++  constexpr uint64_t P1 = 0x9e3779b185ebca87ull, P2 = 0xc2b2ae3d27d4eb4full, P3 = 0x165667b19e3779f9ull, P4 = 0x85ebca77c2b2ae63ull;
++  const uint8_t *p = reinterpret_cast<const uint8_t *>(pixels);
++  const size_t bytes = size_t(count) * 4;
++  uint64_t a = P1 + P2, b = P2, c = 0, d = 0 - P1;
++  size_t i = 0;
++  for (; i + 32 <= bytes; i += 32) {
++    uint64_t w[4];
++    memcpy(w, p + i, 32);
++    a = rotl(a + w[0] * P2, 31) * P1;
++    b = rotl(b + w[1] * P2, 31) * P1;
++    c = rotl(c + w[2] * P2, 31) * P1;
++    d = rotl(d + w[3] * P2, 31) * P1;
++  }
++  uint64_t h = rotl(a, 1) + rotl(b, 7) + rotl(c, 12) + rotl(d, 18) + bytes;
++  for (; i + 8 <= bytes; i += 8) {
++    uint64_t w;
++    memcpy(&w, p + i, 8);
++    h = rotl(h ^ (rotl(w * P2, 31) * P1), 27) * P1 + P4;
++  }
++  for (; i + 4 <= bytes; i += 4) {
++    uint32_t w;
++    memcpy(&w, p + i, 4);
++    h = rotl(h ^ (uint64_t(w) * P1), 23) * P2 + P3;
++  }
++  h ^= h >> 33;
++  h *= P2;
++  h ^= h >> 29;
++  h *= P3;
++  h ^= h >> 32;
++  return h ? h : 1;
++}
++
++// One composed row (pixels 0..width of `line`) into the panel row `dst`: each segment whose hash differs from `hashes` (or every one,
++// `force`) is written and its hash recorded; neighbouring segments that changed are written as one run. write(dst offset in bytes,
++// source, bytes) does the store (memcpy, and the cache clean with a cacheable framebuffer). Returns the bytes written.
++template <typename Write>
++inline uint64_t writeRowDirty(const uint32_t *line, uint64_t *hashes, uint32_t width, bool force, Write &&write)
++{
++  uint64_t written = 0;
++  uint32_t runStart = 0, runEnd = 0;   // pixels [runStart, runEnd) still to write
++  for (uint32_t x = 0, s = 0; x < width; x += kSegment, s++) {
++    const uint32_t n = width - x < kSegment ? width - x : kSegment;
++    const uint64_t h = spanHash(line + x, n);
++    if (force || hashes[s] != h) {
++      hashes[s] = h;
++      if (runEnd != x) {
++        if (runEnd > runStart) write(uint64_t(runStart) * 4, line + runStart, uint64_t(runEnd - runStart) * 4);
++        written += uint64_t(runEnd - runStart) * 4;
++        runStart = x;
++      }
++      runEnd = x + n;
++    }
++  }
++  if (runEnd > runStart) write(uint64_t(runStart) * 4, line + runStart, uint64_t(runEnd - runStart) * 4);
++  written += uint64_t(runEnd - runStart) * 4;
++  return written;
++}
++
++// A row written some other way (a cursor or damage rectangle from x0 to x1): the segments it touched are no longer known.
++inline void forgetSegments(uint64_t *hashes, int64_t x0, int64_t x1, uint32_t width)
++{
++  if (x0 < 0) x0 = 0;
++  if (x1 > int64_t(width)) x1 = width;
++  for (int64_t s = x0 / kSegment; s * kSegment < x1; s++) hashes[s] = 0;
++}
++
++// y700-dmt: may the job's rows be read out of order (several bands)? Only when its frame is known to be drawn. holdKnown: the display
++// hold answered when the newest swap in the job was admitted, so no frame was still queued in the Metal frontend unnoticed; covered:
++// the copy thread waited for the job's fences and saw them retired; fenced/fenceRetired: the job's own fence, which a merge may carry
++// beside an older job's watermark (the hold's wait does not look at it).
++inline bool parallelAllowed(bool holdKnown, bool covered, bool fenced, bool fenceRetired)
++{
++  return holdKnown && covered && (!fenced || fenceRetired);
++}
++
++}  // namespace y700disp
